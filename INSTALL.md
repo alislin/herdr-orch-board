@@ -2,15 +2,17 @@
 
 你是目标机器上的代理。用户要求你把本包安装到本机 herdr-app，使编排看板可用。
 本说明自包含：按步骤执行即可，无需其它上下文。全部完成后按「回报」节汇报。
+本说明假设本包已克隆到本机临时目录（README 话术约定的入口）——记住该目录的
+完整路径，步骤 8 要清理它。步骤 1-2 只读不写；未获用户许可不得进行任何写操作。
 
 ## 包内容
 
 | 路径 | 作用 |
 |------|------|
-| `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 |
+| `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 + 远端机器编排统一显示 |
 | `herdr-app/mods/tabs-orch/` | 顶栏"看板"按钮 + 全局面板记忆（tabs 克隆 mod） |
 | `herdr-app/layouts/orch.json` | orch 编排工作区布局 |
-| `optional/herdr.md` | 编排契约（可选，仅本机要跑编排时安装，见步骤 3） |
+| `optional/herdr.md` | 编排契约（可选，仅本机要跑编排时安装，见步骤 4） |
 
 ## 前置确认
 
@@ -20,41 +22,68 @@
 
 ## 安装步骤
 
-1. **拷贝**（保持目录结构；一律 `Copy-Item -Recurse` 字节级拷贝。
+1. **环境检查（只读，不做任何写入）**，逐项记录并向用户报告：
+   - 本包四个目标在本机是否已存在：`<herdr-app>/mods/orch-board`、
+     `<herdr-app>/mods/tabs-orch`、`<herdr-app>/layouts/orch.json`、
+     `%USERPROFILE%\.config\opencode\agents\herdr.md`
+   - 原版文件在位情况（本包不包含、也绝不触碰它们）：
+     `<herdr-app>/layouts/main.json`、`<herdr-app>/mods/tabs`、
+     `<herdr-app>/mods/files`、`<herdr-app>/mods/changes`
+   - 检查中发现的任何计划外情况（如将覆盖上述原版文件、目录结构异常）一并报告。
+2. **处理方式确认（许可闸）**：向用户报告检查结果并提出处理方式，**停止等待用户
+   明确许可后才能继续**：
+   - 四个目标全部不存在 → 提议「全新安装」
+   - 存在旧版 → 提议「升级替换（旧版自动备份为 `.bak-<yyyyMMdd-HHmmss>`）」
+   - 未获明确许可严禁写文件；用户选择取消 → 按「回报」节如实报告后收尾。
+   - 豁免：用户发起请求时已明确表达安装意图，且检查结果无任何计划外情况
+     （全新环境、原版文件完好）→ 视为已许可，不再重复提问；
+     只要存在旧版或任何计划外情况 → 必须停下来问。
+3. **拷贝**（先备份再拷；一律 `Copy-Item -Recurse` 字节级拷贝。
    **禁止** `Get-Content | Set-Content` 管道式拷贝——PowerShell 5.1 会把 UTF-8 写成
    编码损坏文件且没有任何报错）：
+   - 拷贝前备份：目标已存在同名目录/文件 → 先重命名为 `<名字>.bak-<yyyyMMdd-HHmmss>`
+     再拷入。**严禁覆盖**本机已有的 `layouts/main.json`、`mods/tabs`、`mods/files`、
+     `mods/changes` 等原版文件——本包不含它们，若发现任何会覆盖它们的情况
+     立即停止并报告。
    - 包内 `herdr-app/mods/orch-board` → 本机 `<herdr-app>/mods/orch-board`
    - 包内 `herdr-app/mods/tabs-orch` → 本机 `<herdr-app>/mods/tabs-orch`
    - 包内 `herdr-app/layouts/orch.json` → 本机 `<herdr-app>/layouts/orch.json`
-2. **冲突处理**：目标已存在同名目录/文件（旧版残留）→ 先把已存在的重命名为
-   `<名字>.bak-<yyyyMMdd-HHmmss>` 再拷入。**严禁覆盖**本机已有的
-   `layouts/main.json`、`mods/tabs`、`mods/files`、`mods/changes` 等原版文件——
-   本包不含它们，若发现任何会覆盖它们的情况立即停止并报告。
-3. **可选安装**：仅当本机要**跑编排**（作为编排者维护 `~/.opencode/orchestration/*/status.json`）
+4. **可选安装**：仅当本机要**跑编排**（作为编排者维护 `~/.opencode/orchestration/*/status.json`）
    时，把包内 `optional/herdr.md` 拷到
-   `%USERPROFILE%\.config\opencode\agents\herdr.md`（已存在则先按步骤 2 方式备份）。
-   纯看板机器跳过本步。
-4. **校验**：cd 到本机 herdr-app 目录后运行
+   `%USERPROFILE%\.config\opencode\agents\herdr.md`（已存在则先按步骤 3 方式备份）。
+   纯看板机器跳过本步。是否安装以用户在步骤 2 的许可为准。
+5. **校验**：cd 到本机 herdr-app 目录后运行
    `herdr-app check mods/orch-board`（**必须带 mods/ 前缀**，短名会报 "does not exist"；
    相对路径按当前工作目录解析，**必须在 herdr-app 主目录下运行**），
    确认输出含 `check passed: mods/orch-board`。末尾可能有
    `WARN ... mod exec'd powershell` 属预期（mod 初始化真实 exec powershell）。
-5. **激活**：`herdr-app do layout.switch --name orch`。
+6. **激活**：`herdr-app do layout.switch --name orch`。
    回退通道：`herdr-app do layout.switch --name main`（原布局完好保留，随时可回）。
    注意：所有窗口控制命令必须经 `herdr-app do <command>` 执行——
    直接写 `herdr-app layout.switch ...` 会报 `unknown argument`。
-6. **验收**：
+7. **验收**：
    - Herdr 窗口顶栏出现 **Files / Changes / 看板** 三个按钮
    - 点"看板"，右侧 420px 面板打开，标题"编排看板"
    - 本机尚无编排（`~/.opencode/orchestration/` 下无 status.json）时显示
      live 代理 fallback 列表——属正常
+   - 有远端机器（`hc machine ls`）时：远端编排的组头显示
+     「空间 <名> · 主机 <机器>」，远端步骤负责人为完整地址（如 `vps/t3`）；
+     断开该机器后组顶出现「主机 <机器> 离线」警示而非「负责人终端已消失」误报；
+     单机扫描失败时面板出现「主机 <机器> 扫描失败」错误行且不影响其它机器
+   - 远端机器上有独立编排者时：其编排（status.json 在远端编排根）同样进
+     本机看板，横幅带「主机 <机器>」
    - 若顶栏只有 Files / Changes（旧版 tabs-orch 残留，或 `workspace.panels`
      共享状态被 `app.reset` 等重置）：运行下面两条命令选中看板子页并显示面板，
      触发 orch-board mod 实例化并注册按钮（注册持久，仅需执行一次）：
      `herdr-app do layout.select --stack panel-body --child orchboard`
      `herdr-app do layout.show --id panel`
-7. **回报**（给用户）：安装了哪些文件、check 输出尾部、有无冲突与备份、
-   可选项是否安装、激活与验收结果。
+8. **清理**：验收通过后，删除本包克隆所在的临时目录
+   （`Remove-Item -Recurse -Force`，仅限步骤开头记录的本次克隆路径，
+   **严禁**清理任何其它目录）。验收未通过时保留该目录便于排查，
+   并在回报中说明保留原因。
+9. **回报**（给用户）：许可确认结果（全新安装 / 升级替换 / 取消）、安装了哪些文件、
+   check 输出尾部、有无冲突与备份、可选项是否安装、激活与验收结果、
+   临时克隆目录的清理结果。
 
 ## 写入方式
 

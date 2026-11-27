@@ -1,10 +1,16 @@
 // orch-board — 编排看板：任务清单(steps) + 客观代理状态(hc 活数据)。
-// 语义层: ~/.opencode/orchestration/*/status.json，由编排代理按 herdr.md
-//   「编排账本与状态视图」条款维护（先记账，后等待；派发前写全计划清单；
-//   时间戳必须实取带时刻；owner 只写单一标识符——地址或名称均可）。
+// 语义层: 本机与各远端机器的 ~/.opencode/orchestration/*/status.json，由编排
+//   代理按 herdr.md「编排账本与状态视图」条款维护（先记账，后等待；派发前写
+//   全计划清单；时间戳必须实取带时刻；owner 只写单一标识符——本地写地址或
+//   名称均可，远端必须写带机器前缀的完整地址如 vps/t3）。
 //   overall: waiting-user | waiting-worker | waiting-task | wrapping-up | done
 //   steps[].state: pending | active | done | blocked（active 必带 started_at）
-// 客观层: terminals() 活数据（status / state / turn / labels）。
+// 多机扫描: machines() 枚举连接的机器，仅 layout:"ready" 纳入；平台探测链
+//   sh → powershell → pwsh → cmd 调 powershell(-EncodedCommand)，按机器缓存，
+//   机器离线清缓存、恢复后重探；远端 board 的 tag 加机器前缀（<机器>/<目录>），
+//   折叠/隐藏/首见等 localStorage 键与修剪随之按机器隔离。离线机器保留最后
+//   已知 boards 并在组顶警示；单机扫描失败显示错误行，不闪空、不拖垮他机。
+// 客观层: terminals() 活数据（status / state / turn / labels，含远端终端）。
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
 //   分组按工作空间（worker 派发空间），组头不跨编排求和。
 // 告警（仅 active 步骤）: owner 终端消失 / idle 超阈值 / 已超 ETA / 已超升级时限。
@@ -17,7 +23,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, theme, run, shared, setShared } from "herdr";
+import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared } from "herdr";
 
 // active 步骤的 owner idle 超过 20 分钟 → 疑似停滞告警。
 const STALE_MS = 20 * 60 * 1000;
@@ -35,6 +41,94 @@ const OVERALL = {
 };
 const PRIO = { "waiting-user": 4, "waiting-worker": 3, "waiting-task": 3, "wrapping-up": 2, "done": 1 };
 const STEP_STATES = ["pending", "active", "done", "blocked"];
+
+// ---- 远端机器扫描 ----
+// Windows 扫描脚本：本地与远端共用（root 由 $HOME 解析——远端落到那台机器的
+// 家目录，本地同路径）。输出 {dirs, rows:[{dir, json, mtime}]}。
+const PS_SCAN = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+  "$root = Join-Path (Join-Path $HOME '.opencode') 'orchestration'; " +
+  "$r = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { " +
+  "$f = Join-Path $_.FullName 'status.json'; if (Test-Path -LiteralPath $f) { @{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds } } }; " +
+  "$dirs = (Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue).Name; " +
+  "@{ dirs = @($dirs); rows = @($r) } | ConvertTo-Json -Depth 4 -Compress";
+// POSIX 扫描脚本：输出与 PS 同构的 {dirs, rows}。status.json 内容 base64 编码
+// （字母表即 JSON 安全字符，免转义；macOS/BusyBox base64 默认折行 → tr 除换行；
+// 无 base64 命令时回退 openssl；mtime 秒 → 毫秒）。目录名剥离引号/反斜杠，
+// 防止编排目录名破坏 JSON 结构。
+const SH_SCAN = `root="$HOME/.opencode/orchestration"
+[ -d "$root" ] || { printf '{"dirs":[],"rows":[]}'; exit 0; }
+printf '{"dirs":['
+sep=1
+for e in "$root"/*; do
+  [ -d "$e" ] || continue
+  n=$(basename "$e" | tr -d '"\\\\')
+  if [ "$sep" = 1 ]; then sep=0; else printf ','; fi
+  printf '"%s"' "$n"
+done
+printf '],"rows":['
+sep=1
+for e in "$root"/*; do
+  [ -d "$e" ] || continue
+  f="$e/status.json"
+  [ -f "$f" ] || continue
+  n=$(basename "$e" | tr -d '"\\\\')
+  m=$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0)
+  m=$((m * 1000))
+  if command -v base64 >/dev/null 2>&1; then b=$(base64 "$f" | tr -d "\\n")
+  elif command -v openssl >/dev/null 2>&1; then b=$(openssl base64 -A < "$f")
+  else b=""; fi
+  if [ "$sep" = 1 ]; then sep=0; else printf ','; fi
+  printf '{"dir":"%s","json":"%s","mtime":%s}' "$n" "$b" "$m"
+done
+printf ']}\n'`;
+// UTF-16LE base64：PowerShell -EncodedCommand 投递用（经 cmd 入口时避开其
+// 引号/^/%/& 转义解析，cmd 只看到一个无特殊字符的 token）。
+const B64T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+function b64Utf16(s) {
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    bytes.push(c & 0xff, (c >> 8) & 0xff);
+  }
+  let out = "", buf = 0, bits = 0;
+  for (const b of bytes) {
+    buf = (buf << 8) | b; bits += 8;
+    while (bits >= 6) { out += B64T[(buf >> (bits - 6)) & 63]; bits -= 6; }
+  }
+  if (bits > 0) out += B64T[(buf << (6 - bits)) & 63];
+  while (out.length % 4) out += "="; // 标准 padding：-EncodedCommand 底层 Convert.FromBase64String 要求补齐
+  return out;
+}
+// base64 → 字节 → UTF-8 解码（POSIX 扫描输出的 json 字段）。手写实现，
+// 不依赖引擎内建 atob / TextDecoder（内嵌引擎可用性不确定）。
+function b64Utf8(s) {
+  const t = String(s ?? "").replace(/[^A-Za-z0-9+/=]/g, "");
+  const bytes = [];
+  let buf = 0, bits = 0;
+  for (const ch of t) {
+    if (ch === "=") break;
+    const v = B64T.indexOf(ch);
+    if (v < 0) continue;
+    buf = (buf << 6) | v; bits += 6;
+    if (bits >= 8) { bits -= 8; bytes.push((buf >> bits) & 0xff); }
+  }
+  let out = "", i = 0;
+  while (i < bytes.length) {
+    const b = bytes[i];
+    let cp, n;
+    if (b < 0x80) { cp = b; n = 1; }
+    else if (b < 0xe0) { cp = b & 0x1f; n = 2; }
+    else if (b < 0xf0) { cp = b & 0x0f; n = 3; }
+    else { cp = b & 0x07; n = 4; }
+    for (let k = 1; k < n && i + k < bytes.length; k++) cp = (cp << 6) | (bytes[i + k] & 0x3f);
+    i += n;
+    if (cp > 0xffff) {
+      cp -= 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    } else out += String.fromCharCode(cp);
+  }
+  return out;
+}
 
 const stripBom = (s) => String(s ?? "").replace(/^\uFEFF/, "");
 const hm = (d) => {
@@ -88,11 +182,43 @@ function resolveOwner(owner, byAny) {
   return null;
 }
 // 终端所在空间名：labels["herdr.space"] 是空间 ID，需经 spaces() 查名。
+// 远端终端 labels 里的空间 ID 不带机器前缀，而 spaces() 的远端空间 ID 带前缀
+// ——按终端地址的机器前缀拼出第二种形态容错匹配。
 function spaceNameOf(term, spaceList) {
   const sid = term?.labels?.["herdr.space"];
   if (!sid || !Array.isArray(spaceList)) return null;
-  const s = spaceList.find((sp) => sp.id === sid);
+  const hit = (id) => spaceList.find((sp) => sp.id === id);
+  let s = hit(sid);
+  if (!s) {
+    const addr = String(term?.address ?? "");
+    const i = addr.indexOf("/");
+    if (i > 0) s = hit(addr.slice(0, i + 1) + sid);
+  }
   return s ? (s.name || null) : null;
+}
+
+// machines() 已知机器名单（渲染/推导时现取，免缓存陈旧）。
+function knownMachines() {
+  return new Set(machines().map((m) => m.name).filter(Boolean));
+}
+// 地址的机器前缀："vps/t3" → "vps"。须命中已知机器名单，防把普通字符串误判成机器。
+function addressMachine(addr, known) {
+  const s = String(addr ?? "");
+  const i = s.indexOf("/");
+  if (i <= 0) return null;
+  const m = s.slice(0, i);
+  return known.has(m) ? m : null;
+}
+// board 的机器归属（分组/横幅显示用，三级降级）：扫描来源机器（远端编排）→
+// 步骤 owner 地址前缀 → 空间反查 SpaceInfo.machine；皆无 → null（本机）。
+function boardMachine(b, known, spaceList) {
+  if (b.machine) return b.machine;
+  for (const s of b.steps) {
+    const m = addressMachine(s.owner, known);
+    if (m) return m;
+  }
+  const sp = spaceList.find((x) => x.name === b.space);
+  return sp && sp.machine ? sp.machine : null;
 }
 
 export default class OrchBoard extends View {
@@ -112,6 +238,12 @@ export default class OrchBoard extends View {
     if (!this.hidden || typeof this.hidden !== "object") this.hidden = {};
     try { this.summaryOpen = JSON.parse(localStorage.getItem("orchboard.summaryopen") ?? "false") === true; } catch { this.summaryOpen = false; }
     try { this.showArchived = JSON.parse(localStorage.getItem("orchboard.showarchived") ?? "false") === true; } catch { this.showArchived = false; }
+    // 远端机器状态：remoteBoards 机器名 → 该机 boards（tag 已带机器前缀，扫描
+    // 失败时保留旧值不闪空）；machineShell 平台探测缓存（sh | powershell | pwsh |
+    // ps-cmd）；machineErr 机器名 → 最近一次扫描错误。
+    this.remoteBoards = new Map();
+    this.machineShell = new Map();
+    this.machineErr = new Map();
     // 注册标题栏"看板"面板按钮（tabs-orch 按 workspace.panels 渲染 Files/Changes/看板）。
     try {
       const panels = shared("workspace.panels");
@@ -132,7 +264,7 @@ export default class OrchBoard extends View {
     try { return JSON.parse(stripBom(s)); } catch { return null; }
   }
 
-  normalize(data, tag, mtime) {
+  normalize(data, tag, mtime, machine) {
     if (!data || typeof data !== "object" || Array.isArray(data)) return null;
     const steps = (Array.isArray(data.steps) ? data.steps : []).map((s, i) => ({
       id: s && s.id != null ? String(s.id) : String(i + 1),
@@ -151,6 +283,7 @@ export default class OrchBoard extends View {
     }));
     return {
       tag: tag ?? "",
+      machine: machine ?? null,
       task: data.task != null ? String(data.task) : tag ?? "未命名编排",
       repo: data.repo != null ? String(data.repo) : "",
       space: data.space != null ? String(data.space) : "",
@@ -173,46 +306,128 @@ export default class OrchBoard extends View {
       const file = props()?.file;
       if (file) {
         const txt = (await readTextFile(file).catch(() => null)) ?? "";
-        const b = this.normalize(this.safeParse(txt), file);
+        const b = this.normalize(this.safeParse(txt), file, undefined, null);
         this.boards = b ? [b] : [];
         this.scanErr = b ? null : "status.json 不存在或不是 JSON 对象: " + file;
         this.autoFold();
         return;
       }
-      const root = (home() + "/.opencode/orchestration").replace(/'/g, "''");
-      const ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
-        "$r = Get-ChildItem -LiteralPath '" + root + "' -Directory -ErrorAction SilentlyContinue | ForEach-Object { " +
-        "$f = Join-Path $_.FullName 'status.json'; if (Test-Path -LiteralPath $f) { @{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds } } }; " +
-        "$dirs = (Get-ChildItem -LiteralPath '" + root + "' -Directory -ErrorAction SilentlyContinue).Name; " +
-        "@{ dirs = @($dirs); rows = @($r) } | ConvertTo-Json -Depth 4 -Compress";
-      const r = await exec("powershell", ["-NoProfile", "-Command", ps]).catch(() => null);
+      // 本地编排根（PowerShell，root 由脚本内 $HOME 解析，与远端共用同一脚本）。
+      let localBoards = [];
+      const liveBySource = new Map(); // 来源("local" | 机器名) → 活 tag 集；仅本轮成功且自洽的来源收录
+      const r = await exec("powershell", ["-NoProfile", "-Command", PS_SCAN]).catch(() => null);
       if (!r || r.code !== 0) {
         this.scanErr = r ? (r.stderr || "扫描失败") : "exec 不可用";
-        this.boards = [];
-        return;
+      } else {
+        this.scanErr = null;
+        const parsed = this.parseRows(r.stdout, null);
+        localBoards = parsed.boards;
+        // 修剪守卫：dirs 数组缺失（null）跳过；目录清空却仍读到 status.json 行
+        // （枚举自相矛盾 = 瞬时失败，如 dirs=[null]）跳过。真空根（全删）正常清。
+        if (parsed.dirNames !== null && !(parsed.dirNames.length === 0 && parsed.hasJson))
+          liveBySource.set("local", new Set(parsed.dirNames));
       }
-      this.scanErr = null;
-      let rows = [];
-      let dirNames = null; // null = 未确认拿到 dirs 数组（解析失败/旧形态）→ 跳过 prune，严禁全量误删
-      try {
-        const v = this.safeParse(r.stdout || "{}");
-        if (v && !Array.isArray(v) && typeof v === "object" && Array.isArray(v.dirs)) {
-          dirNames = v.dirs.filter((x) => x != null && x !== "").map(String);
-          rows = Array.isArray(v.rows) ? v.rows : v.rows ? [v.rows] : [];
-        } else {
-          rows = Array.isArray(v) ? v : v ? [v] : [];
-        }
-      } catch { rows = []; }
-      const hasJsonRows = rows.some((x) => x && x.json);
-      this.boards = rows.filter((x) => x && x.json).map((x) => this.normalize(this.safeParse(x.json), x.dir, x.mtime)).filter(Boolean);
-      this.boards.sort((a, b) =>
+      // 远端机器并行扫描（单机失败记 machineErr，不影响本地与他机）。
+      await this.scanRemote(liveBySource);
+      const remote = [];
+      for (const list of this.remoteBoards.values()) remote.push(...list);
+      this.boards = [...localBoards, ...remote].sort((a, b) =>
         (PRIO[b.overall] ?? 0) - (PRIO[a.overall] ?? 0) ||
         String(b.updated).localeCompare(String(a.updated)));
-      // 修剪守卫：dirs 数组缺失（null）跳过；目录清空却仍读到 status.json 行
-      // （枚举自相矛盾 = 瞬时失败，如 dirs=[null]）跳过。真空根（全删）正常清。
-      if (dirNames !== null && !(dirNames.length === 0 && hasJsonRows)) this.pruneStorage(dirNames);
+      // localStorage 修剪：只动「本轮成功扫描且枚举自洽」来源的键，未扫来源不动。
+      if (liveBySource.size > 0) this.pruneStorage(liveBySource);
       this.autoFold();
     } finally { this.scanning = false; }
+  }
+
+  // 扫描输出 → boards：{dirs, rows} JSON（PS 原生 / POSIX base64 行格式共用）。
+  // dirNames null = 未确认拿到 dirs 数组（解析失败/旧形态）；hasJson 供修剪守卫。
+  // 远端 board 的 tag 加机器前缀（<机器>/<目录>）→ localStorage 键按机器隔离。
+  parseRows(out, machine, b64json) {
+    let rows = [];
+    let dirNames = null;
+    try {
+      const v = this.safeParse(out || "{}");
+      if (v && !Array.isArray(v) && typeof v === "object" && Array.isArray(v.dirs)) {
+        dirNames = v.dirs.filter((x) => x != null && x !== "").map(String);
+        rows = Array.isArray(v.rows) ? v.rows : v.rows ? [v.rows] : [];
+      } else {
+        rows = Array.isArray(v) ? v : v ? [v] : [];
+      }
+    } catch { rows = []; }
+    const hasJson = rows.some((x) => x && x.json);
+    const tag = (d) => (machine ? machine + "/" + d : String(d));
+    const boards = rows.filter((x) => x && x.json)
+      .map((x) => this.normalize(this.safeParse(b64json ? b64Utf8(x.json) : x.json), tag(x.dir), x.mtime, machine ?? null))
+      .filter(Boolean);
+    return { boards, dirNames, hasJson };
+  }
+
+  // 远端扫描调度：machines() 枚举，仅 layout:"ready" 纳入；离线/加载中的机器
+  // 清平台探测缓存（恢复 ready 后重探）并保留旧 boards（渲染按离线警示）；
+  // 机器从连接消失则其 boards 与错误一并清除。
+  async scanRemote(liveBySource) {
+    const ms = machines();
+    const listed = new Set(ms.map((m) => m.name).filter(Boolean));
+    for (const k of [...this.remoteBoards.keys()]) if (!listed.has(k)) this.remoteBoards.delete(k);
+    for (const k of [...this.machineErr.keys()]) if (!listed.has(k)) this.machineErr.delete(k);
+    const jobs = [];
+    for (const m of ms) {
+      if (!m.name) continue;
+      if (m.layout !== "ready") { this.machineShell.delete(m.name); this.machineErr.delete(m.name); continue; }
+      jobs.push(this.scanMachine(m.name, liveBySource));
+    }
+    if (jobs.length) await Promise.allSettled(jobs);
+  }
+
+  async scanMachine(name, liveBySource) {
+    try {
+      let shell = this.machineShell.get(name);
+      if (!shell) {
+        shell = await this.probeMachine(name);
+        if (!shell) { this.machineErr.set(name, "无可用执行入口（sh / powershell / pwsh / cmd 均失败）"); return; }
+        this.machineShell.set(name, shell);
+      }
+      const opts = { on: name, timeout: 20000 };
+      let r = null;
+      if (shell === "sh") r = await exec("sh", ["-c", SH_SCAN], opts).catch(() => null);
+      else if (shell === "ps-cmd") r = await exec("cmd", ["/c", "powershell", "-NoProfile", "-EncodedCommand", b64Utf16(PS_SCAN)], opts).catch(() => null);
+      else r = await exec(shell, ["-NoProfile", "-Command", PS_SCAN], opts).catch(() => null);
+      if (!r || r.code !== 0) {
+        this.machineErr.set(name, r ? (r.stderr || "exit " + r.code) : "exec 失败（不可达或超时）");
+        return;
+      }
+      const parsed = this.parseRows(r.stdout, name, shell === "sh");
+      // 修剪守卫同本地：dirs 缺失跳过；目录清空却仍读到行（自相矛盾）跳过。
+      if (parsed.dirNames !== null && !(parsed.dirNames.length === 0 && parsed.hasJson))
+        liveBySource.set(name, new Set(parsed.dirNames.map((d) => name + "/" + d)));
+      this.remoteBoards.set(name, parsed.boards);
+      this.machineErr.delete(name);
+    } catch (e) {
+      this.machineErr.set(name, String((e && e.message) || e));
+    }
+  }
+
+  // 平台探测：sh（POSIX 必有）→ powershell / pwsh（Windows 直接入口）→
+  // cmd /c powershell -EncodedCommand（PowerShell 存在但直接入口失败，
+  // 如 exec 经 cmd 转发的环境）。全失败返回 null（该机记扫描错误）。
+  async probeMachine(name) {
+    const tries = [
+      ["sh", ["-c", "uname"]],
+      ["powershell", ["-NoProfile", "-Command", "1"]],
+      ["pwsh", ["-NoProfile", "-Command", "1"]],
+    ];
+    for (const [cmd, args] of tries) {
+      try {
+        const r = await exec(cmd, args, { on: name, timeout: 10000 });
+        if (r.code === 0) return cmd;
+      } catch {}
+    }
+    try {
+      const r = await exec("cmd", ["/c", "powershell", "-NoProfile", "-EncodedCommand", b64Utf16("1")], { on: name, timeout: 10000 });
+      if (r.code === 0) return "ps-cmd";
+    } catch {}
+    return null;
   }
 
   autoFold() {
@@ -224,21 +439,31 @@ export default class OrchBoard extends View {
     }
   }
 
-  // localStorage 修剪：tag 对应目录已不在编排根的条目清除（scan 成功后调用；
-  // dirNames 为编排根当前全部目录名）。orchboard.changed 终端地址键控，不动。
-  pruneStorage(dirNames) {
-    const live = new Set((dirNames ?? []).map(String));
-    const filt = (obj, tagOf) => {
+  // localStorage 修剪：按「本轮成功扫描来源的活 tag 集」清理（scan 成功后调用，
+  // liveBySource: "local" | 机器名 → 活 tag 集；本地 tag = 目录名，远端 = 机器/目录）。
+  // 本地目录名不含 "/"，远端 tag 恰含一个 "/" → 键归属来源可从键本身判定；
+  // 所属来源本轮未成功扫描时键保留不动（严禁全量误删）。stepSeen 键 = tag +
+  // "/" + 步骤 id → 取最后一个 "/" 之前的部分还原 tag。
+  pruneStorage(liveBySource) {
+    const sourceOf = (t) => (String(t).indexOf("/") >= 0 ? String(t).slice(0, String(t).indexOf("/")) : "local");
+    const tagAlive = (t) => {
+      const set = liveBySource.get(sourceOf(t));
+      return set ? set.has(String(t)) : true;
+    };
+    const filt = (obj, alive) => {
       const out = {};
       let dirty = false;
       for (const [k, v] of Object.entries(obj)) {
-        if (live.has(tagOf(k))) out[k] = v; else dirty = true;
+        if (alive(k)) out[k] = v; else dirty = true;
       }
       return dirty ? out : null;
     };
-    const s = filt(this.stepSeen, (k) => String(k).split("/")[0]);
-    const b = filt(this.boardSeen, (k) => k);
-    const h = filt(this.hidden, (k) => k);
+    const s = filt(this.stepSeen, (k) => {
+      const i = String(k).lastIndexOf("/");
+      return i < 0 ? true : tagAlive(String(k).slice(0, i));
+    });
+    const b = filt(this.boardSeen, tagAlive);
+    const h = filt(this.hidden, tagAlive);
     if (s) { this.stepSeen = s; try { localStorage.setItem("orchboard.stepseen", JSON.stringify(s)); } catch {} }
     if (b) { this.boardSeen = b; try { localStorage.setItem("orchboard.boardseen", JSON.stringify(b)); } catch {} }
     if (h) { this.hidden = h; try { localStorage.setItem("orchboard.hidden", JSON.stringify(h)); } catch {} }
@@ -396,7 +621,7 @@ export default class OrchBoard extends View {
     return div().size(9).mt(4).flex_none().rounded(3).border(1.5).border_color(t.dim + "88");
   }
 
-  stepRow(t, b, s, byAny, now) {
+  stepRow(t, b, s, byAny, now, ready, known) {
     const orchFallback = /^orchestrator$/i.test(s.owner ?? "") && b.orchestrator ? b.orchestrator : null;
     const term = s.owner ? (resolveOwner(s.owner, byAny) ?? (orchFallback ? byAny.get(orchFallback) : null)) : null;
     const live = term && term.state === "live";
@@ -404,13 +629,17 @@ export default class OrchBoard extends View {
     const elapsed = this.stepElapsed(b, s, now);
     const active = s.state === "active";
     const addr = term ? (term.address ?? s.owner) : s.owner;
+    const wm = addressMachine(addr, known) ?? addressMachine(s.owner, known);
+    const offline = !!wm && ready && !ready.has(wm);
 
     // 行2: 负责人 + 实时状态 + 时长 + turn（自然折行）
     const line2 = [];
     if (s.owner) line2.push("负责人: " + s.owner);
     else line2.push("待派发");
     if (live) line2.push(ownerSt === "working" ? "🔄 working" : ownerSt ?? "unknown");
-    if (!live && s.owner && (active || s.state === "blocked")) line2.push("负责人终端未找到");
+    if (wm && live && !String(s.owner).startsWith(wm + "/")) line2.push("主机 " + wm);
+    if (!live && s.owner && (active || s.state === "blocked"))
+      line2.push(offline ? "主机 " + wm + " 离线" : "负责人终端未找到");
     const line2Parts = [
       div().flex_none().text_size(11).text_color(!s.owner || !term ? t.dim : t.muted).child(line2.join(" · ")),
       ...(elapsed ? [div().flex_none().text_size(11).text_color(active ? t.working : t.muted).child(elapsed)] : []),
@@ -432,7 +661,7 @@ export default class OrchBoard extends View {
       .w_full().px(10).pt(5).pb(5).gap(2).rounded(8)
       .when(active, (el) => el.bg(t.working + "14"))
       .hover((el) => el.bg(t.hover))
-      .on_click(() => { if (term) run("terminal.peek", { terminal: addr }); })
+      .on_click(() => { if (term && !offline) run("terminal.peek", { terminal: addr }); })
       .children([
         h_flex().gap(8).children([
           this.stepGlyph(t, s),
@@ -475,6 +704,7 @@ export default class OrchBoard extends View {
     }
     const meta = [];
     if (b.repo) meta.push(b.repo);
+    if (b.machine) meta.push("主机 " + b.machine);
     if (b.orchestrator) meta.push("编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : ""));
     if (b.space && b.space !== orchSpace) meta.push("worker 空间 " + b.space);
     meta.push(taskDur);
@@ -531,13 +761,17 @@ export default class OrchBoard extends View {
     ]);
   }
 
-  warnRows(t, b, byAny, now) {
+  warnRows(t, b, byAny, now, ready, known) {
     const rows = [];
     const activeSteps = b.steps.filter((s) => s.state === "active");
     for (const s of activeSteps) {
       const orchFallback = /^orchestrator$/i.test(s.owner ?? "") && b.orchestrator ? b.orchestrator : null;
       const term = s.owner ? (resolveOwner(s.owner, byAny) ?? (orchFallback ? byAny.get(orchFallback) : null)) : null;
-      if (s.owner && !term) rows.push("第 " + s.id + " 步「" + s.title + "」负责人 " + s.owner + " 终端已结束或消失");
+      const wm = addressMachine(s.owner, known);
+      const offline = !!wm && ready && !ready.has(wm);
+      if (s.owner && !term)
+        rows.push("第 " + s.id + " 步「" + s.title + "」负责人 " + s.owner +
+          (offline ? " 所在主机 " + wm + " 离线——终端实况不可用" : " 终端已结束或消失"));
       else if (s.owner && term && term.state === "live" && (term.status ?? "idle") === "idle" && this.idleFor(term.address ?? s.owner, now) > STALE_MS)
         rows.push("第 " + s.id + " 步「" + s.title + "」负责人已 idle " + dur(this.idleFor(term.address ?? s.owner, now)) + " 而步骤仍在进行 → 核验产物并考虑 hc send 唤醒");
       const etaTime = this.etaTime(s);
@@ -548,26 +782,26 @@ export default class OrchBoard extends View {
     return rows;
   }
 
-  section(t, b, byAny, spaceList, now, cx) {
+  section(t, b, byAny, spaceList, now, cx, ready, known) {
     const cls = this.classify(b, now);
     const folded = this.folded.has(b.tag);
-    const warns = folded ? [] : this.warnRows(t, b, byAny, now);
+    const warns = folded ? [] : this.warnRows(t, b, byAny, now, ready, known);
     if (cls === "lost" && !folded) {
       const last = this.lastActivity(b);
       warns.push("距最后动静已 " + dur(now - last) + "（最后更新 " + (b.updated || "时间未知") + "）且编排未完成 → 编排者可能已失联，请人工核验，或 ✕ 手动退出");
     }
     return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
       this.banner(t, b, byAny, spaceList, now, cx, { cls }),
-      ...(folded ? [] : b.steps.map((s) => this.stepRow(t, b, s, byAny, now))),
+      ...(folded ? [] : b.steps.map((s) => this.stepRow(t, b, s, byAny, now, ready, known))),
       ...(warns.map((w) => v_flex().w_full().pt(2).children([
         div().text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + w),
       ]))),
     ]);
   }
 
-  groupHeader(t, gname, boards) {
+  groupHeader(t, gname, boards, machine) {
     return h_flex().w_full().gap(6).items_center().pt(4).children([
-      div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("空间 " + gname),
+      div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("空间 " + gname + (machine ? " · 主机 " + machine : "")),
       div().flex_none().text_size(11).text_color(t.dim).child(boards.length + " 个编排"),
       div().flex_1().border_t(1).border_color(t.border),
     ]);
@@ -617,10 +851,10 @@ export default class OrchBoard extends View {
         ? (span.est ? "~" : "") + (span.allDone ? "总跨度 " : "已进行 ") + dur(span.span)
         : "—";
       return h_flex().gap(8).items_center().w_full()
-        .id("sum-" + g.gname)
+        .id("sum-" + (g.machine ? g.machine + "/" : "") + g.gname)
         .px(4).py(1).rounded(6)
         .children([
-          div().flex_1().min_w(0).text_size(11).text_color(base).child(g.gname),
+          div().flex_1().min_w(0).text_size(11).text_color(base).child(g.gname + (g.machine ? "（" + g.machine + "）" : "")),
           div().flex_none().text_size(11).text_color(base).child(g.boards.length + " 任务"),
           ...(totalN > 0 ? [
             this.miniBar(t, doneN, blockedN, totalN),
@@ -658,9 +892,9 @@ export default class OrchBoard extends View {
     return [head, ...rows];
   }
 
-  fallback(t, now) {
+  fallback(t, now, known) {
     const list = terminals().filter((x) => x.state === "live" && (x.status || x.agent));
-    const rows = list.length ? list.map((x) => this.objectiveRow(t, x, now)) :
+    const rows = list.length ? list.map((x) => this.objectiveRow(t, x, now, known)) :
       [div().w_full().text_size(12).text_color(t.muted)
         .child("编排根下还没有 status.json —— 编排代理按 herdr.md「编排账本与状态视图」条款维护任务清单后，这里显示语义看板")];
     return [v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
@@ -669,9 +903,10 @@ export default class OrchBoard extends View {
     ])];
   }
 
-  objectiveRow(t, x, now) {
+  objectiveRow(t, x, now, known) {
     const live = x.state === "live";
     const st = live ? (x.status ?? "unknown") : null;
+    const wm = addressMachine(x.address, known);
     const bits = [];
     if (live && st === "idle" && this.idleFor(x.address, now) > 0) bits.push("idle " + dur(this.idleFor(x.address, now)));
     if (typeof x.turn === "number") bits.push("turn " + x.turn);
@@ -686,6 +921,7 @@ export default class OrchBoard extends View {
         v_flex().flex_1().gap(2).children([
           h_flex().gap(6).items_center().children([
             this.chip(t, x.agent ?? x.program?.name ?? "agent", t.working),
+            ...(wm ? [this.chip(t, wm, t.dim)] : []),
             div().flex_1().text_size(12.5).font_semibold().text_color(t.foreground)
               .child(x.address + (x.name ? " · " + clean(x.name) : "")),
           ]),
@@ -713,46 +949,58 @@ export default class OrchBoard extends View {
       if (this.hidden[b.tag] || cls === "exit" || cls === "exit-lost") archivedBoards.push(b);
       else activeBoards.push(b);
     }
+    // 机器维度：已知机器名单与 ready 集合渲染时现取，免缓存陈旧。
+    const known = knownMachines();
+    const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name).filter(Boolean));
     // 按工作空间分组（worker 派发空间 → 回退编排者实况空间 → 未标注），
-    // 只由未退出 boards 构建；组间不跨空间求和；组内编排顺序沿用 boards 排序。
+    // 分组键 = 机器 × 空间（不同机器的同名空间不合并），只由未退出 boards
+    // 构建；组间不跨空间求和；组内编排顺序沿用 boards 排序。
     const groups = new Map();
     for (const b of activeBoards) {
       const orch = b.orchestrator ? byAny.get(b.orchestrator) : null;
-      const g = b.space || spaceNameOf(orch, spaceList) || "未标注空间";
-      if (!groups.has(g)) groups.set(g, []);
-      groups.get(g).push(b);
+      const gname = b.space || spaceNameOf(orch, spaceList) || "未标注空间";
+      const machine = boardMachine(b, known, spaceList);
+      const key = (machine ?? "") + "\x00" + gname;
+      if (!groups.has(key)) groups.set(key, { machine, gname, boards: [] });
+      groups.get(key).boards.push(b);
     }
     // 空间排序：第一档（组内含未 done 任务）恒在最前 → 档内按加入锚点倒序
     // （新加入的空间在上）。锚点 = 组内最早 taskStart 三级降级返回值（任务
     // 生命周期内恒定，列表不跳动；禁止用 updated/mtime 等易变值排序）。
     const groupList = [];
-    for (const [gname, boards] of groups) {
-      const tier = boards.some((b) => b.overall !== "done") ? 0 : 1;
+    for (const g of groups.values()) {
+      const tier = g.boards.some((b) => b.overall !== "done") ? 0 : 1;
       let anchor = null;
-      for (const b of boards) {
+      for (const b of g.boards) {
         const ms = this.taskStart(b, now).start.getTime();
         if (anchor === null || ms < anchor) anchor = ms;
       }
-      groupList.push({ gname, boards, tier, anchor: anchor ?? 0 });
+      groupList.push({ machine: g.machine, gname: g.gname, boards: g.boards, tier, anchor: anchor ?? 0 });
     }
     groupList.sort((x, y) => (x.tier - y.tier) || (y.anchor - x.anchor));
     const sections = [];
     for (const g of groupList) {
-      sections.push(this.groupHeader(t, g.gname, g.boards));
-      for (const b of g.boards) sections.push(this.section(t, b, byAny, spaceList, now, cx));
+      sections.push(this.groupHeader(t, g.gname, g.boards, g.machine));
+      if (g.machine && !ready.has(g.machine))
+        sections.push(div().w_full().px(2).text_size(11).font_semibold().text_color(t.blocked)
+          .child("⚠ 主机 " + g.machine + " 离线——以下为最后已知状态，可能过期"));
+      for (const b of g.boards) sections.push(this.section(t, b, byAny, spaceList, now, cx, ready, known));
     }
     // 汇总面板：scanErr 或无未退出空间（全零行无意义）时整个不渲染。
     const showSummary = !this.scanErr && groupList.length > 0;
+    const machineErrRows = [...this.machineErr.entries()].map(([m, e]) =>
+      div().w_full().text_size(11).text_color(t.blocked).child("主机 " + m + " 扫描失败: " + (e || "未知错误")));
     const body = [
       ...(this.scanErr ? [div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr)] : []),
-      ...(sections.length ? sections : this.fallback(t, now)),
+      ...machineErrRows,
+      ...(sections.length ? sections : this.fallback(t, now, known)),
       ...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx),
     ];
     return v_flex().w_full().h_full().min_h(0).p(12).gap(10).bg(t.canvas).children([
       h_flex().gap(8).items_center().children([
         div().flex_none().text_size(12).font_bold().text_color(t.foreground).child("编排看板"),
         div().flex_1().text_size(11).text_color(t.dim)
-          .child("清单: ~/.opencode/orchestration/*/status.json（派发前写全计划，勾步带时间戳）· 客观: hc 实时 · 点步骤跳负责人终端"),
+          .child("清单: 本机与各远端 ~/.opencode/orchestration/*/status.json（派发前写全计划，勾步带时间戳）· 客观: hc 实时 · 点步骤跳负责人终端"),
       ]),
       ...(showSummary ? [this.summaryPanel(t, groupList, now, cx)] : []),
       v_flex().id("board-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(10).children(body),
