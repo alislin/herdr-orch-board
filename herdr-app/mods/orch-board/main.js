@@ -230,6 +230,24 @@ function boardMachine(b, known, spaceList) {
   const sp = spaceList.find((x) => x.name === b.space);
   return sp && sp.machine ? sp.machine : null;
 }
+// 任务的主空间归属（仓库维度）：repo 与某空间 folder 同仓 → 该空间名（用户
+// 的主空间）；无匹配空间 → repo 路径末段（仓库名兜底）；无 repo → null。
+// 同仓 = 两个路径相等或一方是另一方的子路径（兼容 / 与 \）。
+function mainSpaceOf(b, spaceList) {
+  const repo = String(b.repo ?? "").trim();
+  if (!repo) return null;
+  const norm = (p) => String(p).replace(/[\\/]+$/, "").toLowerCase();
+  const r = norm(repo);
+  const hit = spaceList.find((sp) => {
+    const f = String(sp.folder ?? "").trim();
+    if (!f) return false;
+    const nf = norm(f);
+    return nf === r || r.startsWith(nf + "/") || r.startsWith(nf + "\\") || nf.startsWith(r + "/") || nf.startsWith(r + "\\");
+  });
+  if (hit && hit.name) return hit.name;
+  const base = repo.split(/[\\/]/).filter(Boolean).pop();
+  return base ?? null;
+}
 
 export default class OrchBoard extends View {
   init(_props, cx) {
@@ -742,6 +760,8 @@ export default class OrchBoard extends View {
     if (esc) whenMeta.push("升级时限 " + hm(esc));
     const folded = ro ? false : this.folded.has(b.tag);
     const titleColor = ro ? t.dim : lost ? t.muted : t.foreground;
+    // 主空间归属 chip：任务名之前，清单里一眼看到任务属于哪个仓库/主空间。
+    const mainSpace = mainSpaceOf(b, spaceList);
     // ✕ 手动退出：只在 done / 失联标记横幅上（active 任务绝不显示）。
     const canHide = !ro && (b.overall === "done" || lost);
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
@@ -772,6 +792,7 @@ export default class OrchBoard extends View {
       .rounded(6).px(2).py(1)
       .children([
         this.chip(t, label, c),
+        ...(mainSpace ? [this.chip(t, mainSpace, ro ? t.dim : t.muted)] : []),
         div().flex_1().min_w(0).text_size(13).font_bold().text_color(titleColor).truncate().child(b.task),
         ...(lost && !ro ? [this.chip(t, "失联？", t.blocked)] : []),
         ...(total ? [this.chip(t, doneN + "/" + total + " 步", ro || lost ? t.dim : t.muted)] : []),
@@ -888,7 +909,8 @@ export default class OrchBoard extends View {
         .px(4).py(1).rounded(6)
         .children([
           h_flex().gap(6).items_center().w_full().children([
-            div().flex_1().min_w(0).text_size(11).text_color(base).truncate().child(g.gname),
+            div().flex_1().min_w(0).text_size(11).text_color(base).truncate()
+              .child(g.mainSpace ? g.mainSpace + " · " + g.gname : g.gname),
             ...(g.machine ? [this.chip(t, g.machine, t.dim)] : []),
           ]),
           h_flex().gap(8).items_center().w_full().children([
@@ -1014,7 +1036,9 @@ export default class OrchBoard extends View {
         const ms = this.taskStart(b, now).start.getTime();
         if (anchor === null || ms < anchor) anchor = ms;
       }
-      groupList.push({ machine: g.machine, gname: g.gname, boards: g.boards, tier, anchor: anchor ?? 0 });
+      // 组级主空间归属：组内各编排归属唯一才显示（混合仓库的组不标注，防误导）。
+      const owners = [...new Set(g.boards.map((b) => mainSpaceOf(b, spaceList)).filter(Boolean))];
+      groupList.push({ machine: g.machine, gname: g.gname, mainSpace: owners.length === 1 ? owners[0] : null, boards: g.boards, tier, anchor: anchor ?? 0 });
     }
     groupList.sort((x, y) => (x.tier - y.tier) || (y.anchor - x.anchor));
     const sections = [];
