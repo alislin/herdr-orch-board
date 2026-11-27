@@ -12,7 +12,8 @@
 //   已知 boards 并在组顶警示；单机扫描失败显示错误行，不闪空、不拖垮他机。
 // 客观层: terminals() 活数据（status / state / turn / labels，含远端终端）。
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
-//   分组按工作空间（worker 派发空间），组头不跨编排求和。
+//   waiting-user / wrapping-up / 失联标记视为暂停——时长冻结到「最后动静」，
+//   不再随墙钟跳动；分组按工作空间（worker 派发空间），组头不跨编排求和。
 // 告警（仅 active 步骤）: owner 终端消失 / idle 超阈值 / 已超 ETA / 已超升级时限。
 // 汇总面板: 顶部固定可折叠，只统计未退出 boards；空间内并行任务不相加（墙钟跨度）。
 // 退出机制: 视图层隐藏（mod 不删不移磁盘文件）——done >48h / 失联(未 done)
@@ -136,6 +137,15 @@ const hm = (d) => {
   const p = (n) => String(n).padStart(2, "0");
   return p(d.getHours()) + ":" + p(d.getMinutes());
 };
+// 时间戳短格式：当天显示 HH:mm，跨天显示 M-d HH:mm（完整 ISO 串在窄面板太长）。
+// 解析失败原样返回（不虚构时刻）。
+function whenShort(s) {
+  const d = parseWhen(s);
+  if (!d) return String(s ?? "");
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay ? hm(d) : (d.getMonth() + 1) + "-" + d.getDate() + " " + hm(d);
+}
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
 function dur(ms) {
   if (ms < 0) ms = 0;
@@ -577,8 +587,17 @@ export default class OrchBoard extends View {
     return h_flex().w(w).h(4).flex_none().rounded(2).overflow_hidden().bg(t.dim + "33").children(segs);
   }
 
+  // 任务是否处于"实际停止推进"的状态：等待用户决定 / 收尾 / 失联标记。
+  // 暂停态的任务时长冻结到「最后动静」（lastActivity 取值链），不再随墙钟跳动。
+  taskPaused(b, now) {
+    if (b.overall === "waiting-user" || b.overall === "wrapping-up") return true;
+    return this.classify(b, now) === "lost";
+  }
+
   // 空间墙钟跨度（并行任务/编排不相加）：
-  //   未全 done → now − 组内最早 taskStart；全 done → 最早 taskStart → 最晚 finished_at。
+  //   组内有任务在跑（未 done 且非暂停）→ now − 组内最早 taskStart，实时；
+  //   组内全部完成或暂停 → 最早 taskStart → 组内最晚终点（done 用最晚
+  //   finished_at，其余用最后动静），冻结不再随墙钟跳。
   //   最早起点来自估算（boardSeen 首见）时带 ~ 前缀。返回 null 表示组内无可算起点。
   groupSpan(boards, now) {
     let earliest = null, est = false;
@@ -588,14 +607,18 @@ export default class OrchBoard extends View {
       if (earliest === null || ms < earliest) { earliest = ms; est = ts.estimated; }
     }
     if (earliest === null) return null;
+    const running = boards.some((b) => b.overall !== "done" && !this.taskPaused(b, now));
     const allDone = boards.length > 0 && boards.every((b) => b.overall === "done");
     let end = null;
-    if (allDone) {
+    if (!running) {
       for (const b of boards) {
+        let t = null;
         for (const s of b.steps) {
           const f = parseWhen(s.finished_at);
-          if (f && (end === null || f.getTime() > end)) end = f.getTime();
+          if (f && (t === null || f.getTime() > t)) t = f.getTime();
         }
+        if (t === null) t = this.lastActivity(b);
+        if (t !== null && (end === null || t > end)) end = t;
       }
     }
     return { span: (end ?? now) - earliest, est, allDone };
@@ -688,7 +711,8 @@ export default class OrchBoard extends View {
     const orch = b.orchestrator ? byAny.get(b.orchestrator) : null;
     const orchAgent = b.orchestrator ? agents().find((a) => a.address === b.orchestrator) : null;
     const orchSpace = spaceNameOf(orch, spaceList) ?? (orchAgent ? orchAgent.space_name : null);
-    // 任务墙钟时长（从该任务开始；并行步骤不相加）。
+    // 任务墙钟时长（从该任务开始；并行步骤不相加）。暂停态（等用户/收尾/失联）
+    // 冻结到「最后动静」，不再随墙钟跳动。
     const ts = this.taskStart(b, now);
     let taskDur;
     if (b.overall === "done") {
@@ -699,19 +723,23 @@ export default class OrchBoard extends View {
       }
       taskDur = end ? (ts.estimated ? "~任务耗时 " : "任务耗时 ") + dur(end - ts.start)
                     : "~任务已进行 " + dur(now - ts.start) + "（已完成）";
+    } else if (this.taskPaused(b, now)) {
+      const end = this.lastActivity(b);
+      taskDur = (ts.estimated ? "~已进行 " : "已进行 ") + dur((end ?? now) - ts.start);
     } else {
       taskDur = (ts.estimated ? "~任务已进行 " : "任务已进行 ") + dur(now - ts.start);
     }
-    const meta = [];
-    if (b.repo) meta.push(b.repo);
-    if (b.machine) meta.push("主机 " + b.machine);
-    if (b.orchestrator) meta.push("编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : ""));
-    if (b.space && b.space !== orchSpace) meta.push("worker 空间 " + b.space);
-    meta.push(taskDur);
-    if (b.overall_text) meta.push(b.overall_text);
-    if (b.updated) meta.push("更新 " + b.updated);
+    // meta 分三段渲染（420px 窄面板防混排折行）：位置行（单行截断）/
+    // 时间行（单行截断，updated 用短时刻）/ 描述行（overall_text，允许折行）。
+    const whereMeta = [];
+    if (b.repo) whereMeta.push(b.repo);
+    if (b.machine) whereMeta.push("主机 " + b.machine);
+    if (b.orchestrator) whereMeta.push("编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : ""));
+    if (b.space && b.space !== orchSpace) whereMeta.push("worker 空间 " + b.space);
+    const whenMeta = [taskDur];
+    if (b.updated) whenMeta.push("更新 " + whenShort(b.updated));
     const esc = parseWhen(b.escalate_at);
-    if (esc) meta.push("升级时限 " + hm(esc));
+    if (esc) whenMeta.push("升级时限 " + hm(esc));
     const folded = ro ? false : this.folded.has(b.tag);
     const titleColor = ro ? t.dim : lost ? t.muted : t.foreground;
     // ✕ 手动退出：只在 done / 失联标记横幅上（active 任务绝不显示）。
@@ -744,11 +772,10 @@ export default class OrchBoard extends View {
       .rounded(6).px(2).py(1)
       .children([
         this.chip(t, label, c),
-        div().flex_none().text_size(13).font_bold().text_color(titleColor).child(b.task),
+        div().flex_1().min_w(0).text_size(13).font_bold().text_color(titleColor).truncate().child(b.task),
         ...(lost && !ro ? [this.chip(t, "失联？", t.blocked)] : []),
         ...(total ? [this.chip(t, doneN + "/" + total + " 步", ro || lost ? t.dim : t.muted)] : []),
         ...(blockedN && !ro ? [this.chip(t, blockedN + " 项受阻", t.blocked)] : []),
-        div().flex_1(),
         ...unhideBtn,
         ...hideBtn,
         ...(!ro ? [div().flex_none().text_size(11).text_color(t.dim).child(folded ? "展开 ▸" : "折叠 ▾")] : []),
@@ -756,7 +783,11 @@ export default class OrchBoard extends View {
     return v_flex().w_full().gap(3).children([
       foldRow,
       ...(folded ? [] : [
-        div().flex_1().text_size(11).text_color(ro || lost ? t.dim : t.muted).child(meta.join(" · ") || "—"),
+        div().flex_1().min_w(0).text_size(11).text_color(ro || lost ? t.dim : t.muted).truncate()
+          .child(whereMeta.join(" · ") || "—"),
+        div().flex_1().min_w(0).text_size(11).text_color(ro || lost ? t.dim : t.muted).truncate()
+          .child(whenMeta.join(" · ")),
+        ...(b.overall_text ? [div().flex_1().text_size(11).text_color(ro || lost ? t.dim : t.muted).child(b.overall_text)] : []),
       ]),
     ]);
   }
@@ -801,9 +832,10 @@ export default class OrchBoard extends View {
 
   groupHeader(t, gname, boards, machine) {
     return h_flex().w_full().gap(6).items_center().pt(4).children([
-      div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("空间 " + gname + (machine ? " · 主机 " + machine : "")),
+      div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("空间 "),
+      div().flex_1().min_w(0).text_size(11).font_semibold().text_color(t.muted).truncate()
+        .child(gname + (machine ? " · 主机 " + machine : "")),
       div().flex_none().text_size(11).text_color(t.dim).child(boards.length + " 个编排"),
-      div().flex_1().border_t(1).border_color(t.border),
     ]);
   }
 
@@ -832,8 +864,9 @@ export default class OrchBoard extends View {
         div().flex_1(),
         div().flex_none().text_size(11).text_color(t.dim).child(this.summaryOpen ? "收起 ▾" : "展开 ▸"),
       ]);
-    // 展开时每空间一行，行序 = C 的空间排序；420px 面板宽：空间名 flex_1 可折行，
-    // 数值段 flex_none。done 空间（组内全部 done）整行灰化，时长文案改"总跨度"。
+    // 展开时每空间一组两行（420px 窄面板防折行）：行1 = 空间名（truncate 单行，
+    // 永不折行）+ 机器 chip；行2 = 任务数 + miniBar + 步数 + 进行中 + 时长
+    // （右对齐）。done 空间（组内全部 done）整行灰化，时长文案改"总跨度"。
     const rows = this.summaryOpen ? groupList.map((g) => {
       let doneN = 0, totalN = 0, blockedN = 0, runN = 0;
       for (const b of g.boards) {
@@ -850,18 +883,24 @@ export default class OrchBoard extends View {
       const durText = span
         ? (span.est ? "~" : "") + (span.allDone ? "总跨度 " : "已进行 ") + dur(span.span)
         : "—";
-      return h_flex().gap(8).items_center().w_full()
+      return v_flex().gap(2).w_full()
         .id("sum-" + (g.machine ? g.machine + "/" : "") + g.gname)
         .px(4).py(1).rounded(6)
         .children([
-          div().flex_1().min_w(0).text_size(11).text_color(base).child(g.gname + (g.machine ? "（" + g.machine + "）" : "")),
-          div().flex_none().text_size(11).text_color(base).child(g.boards.length + " 任务"),
-          ...(totalN > 0 ? [
-            this.miniBar(t, doneN, blockedN, totalN),
-            div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(doneN + "/" + totalN + " 步"),
-          ] : []),
-          ...(runN > 0 ? [div().flex_none().text_size(10.5).text_color(t.working).child("进行中 " + runN)] : []),
-          div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(durText),
+          h_flex().gap(6).items_center().w_full().children([
+            div().flex_1().min_w(0).text_size(11).text_color(base).truncate().child(g.gname),
+            ...(g.machine ? [this.chip(t, g.machine, t.dim)] : []),
+          ]),
+          h_flex().gap(8).items_center().w_full().children([
+            div().flex_none().text_size(10.5).text_color(base).child(g.boards.length + " 任务"),
+            ...(totalN > 0 ? [
+              this.miniBar(t, doneN, blockedN, totalN),
+              div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(doneN + "/" + totalN + " 步"),
+            ] : []),
+            ...(runN > 0 ? [div().flex_none().text_size(10.5).text_color(t.working).child("进行中 " + runN)] : []),
+            div().flex_1(),
+            div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(durText),
+          ]),
         ]);
     }) : [];
     return v_flex().w_full().p(10).gap(4).rounded(10).bg(t.popover).children([head, ...rows]);
@@ -999,8 +1038,8 @@ export default class OrchBoard extends View {
     return v_flex().w_full().h_full().min_h(0).p(12).gap(10).bg(t.canvas).children([
       h_flex().gap(8).items_center().children([
         div().flex_none().text_size(12).font_bold().text_color(t.foreground).child("编排看板"),
-        div().flex_1().text_size(11).text_color(t.dim)
-          .child("清单: 本机与各远端 ~/.opencode/orchestration/*/status.json（派发前写全计划，勾步带时间戳）· 客观: hc 实时 · 点步骤跳负责人终端"),
+        div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate()
+          .child("清单: 各机 ~/.opencode/orchestration/*/status.json · 客观: hc 实时 · 点步骤跳负责人终端"),
       ]),
       ...(showSummary ? [this.summaryPanel(t, groupList, now, cx)] : []),
       v_flex().id("board-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(10).children(body),
