@@ -1,0 +1,761 @@
+// orch-board — 编排看板：任务清单(steps) + 客观代理状态(hc 活数据)。
+// 语义层: ~/.opencode/orchestration/*/status.json，由编排代理按 herdr.md
+//   「编排账本与状态视图」条款维护（先记账，后等待；派发前写全计划清单；
+//   时间戳必须实取带时刻；owner 只写单一标识符——地址或名称均可）。
+//   overall: waiting-user | waiting-worker | waiting-task | wrapping-up | done
+//   steps[].state: pending | active | done | blocked（active 必带 started_at）
+// 客观层: terminals() 活数据（status / state / turn / labels）。
+// 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
+//   分组按工作空间（worker 派发空间），组头不跨编排求和。
+// 告警（仅 active 步骤）: owner 终端消失 / idle 超阈值 / 已超 ETA / 已超升级时限。
+// 汇总面板: 顶部固定可折叠，只统计未退出 boards；空间内并行任务不相加（墙钟跨度）。
+// 退出机制: 视图层隐藏（mod 不删不移磁盘文件）——done >48h / 失联(未 done)
+//   >48h 标记、>14 天退出，✕ 手动退出；归档区可召回。最后动静取值链:
+//   updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
+// 空间排序: 含未 done 任务的空间恒在最前，档内按加入锚点(taskStart 三级降级，
+//   生命周期内恒定)倒序；组内 boards 顺序维持现状。
+
+import { View, div, svg } from "gpui-kit";
+import { v_flex, h_flex } from "gpui-base";
+import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, theme, run, shared, setShared } from "herdr";
+
+// active 步骤的 owner idle 超过 20 分钟 → 疑似停滞告警。
+const STALE_MS = 20 * 60 * 1000;
+// 退出机制阈值（距"最后动静"）：未 done >48h 失联标记；done >48h 退出；未 done >14 天退出。
+const LOST_MARK_MS = 48 * 3600000;
+const EXIT_MS = 48 * 3600000;
+const LOST_EXIT_MS = 14 * 24 * 3600000;
+
+const OVERALL = {
+  "waiting-user": { label: "⏸ 等用户决定", key: "ansi3" },
+  "waiting-worker": { label: "⏳ 等 worker", key: "working" },
+  "waiting-task": { label: "⏳ 等长任务", key: "working" },
+  "wrapping-up": { label: "收尾中", key: "idle" },
+  "done": { label: "✓ 已完成", key: "done" },
+};
+const PRIO = { "waiting-user": 4, "waiting-worker": 3, "waiting-task": 3, "wrapping-up": 2, "done": 1 };
+const STEP_STATES = ["pending", "active", "done", "blocked"];
+
+const stripBom = (s) => String(s ?? "").replace(/^\uFEFF/, "");
+const hm = (d) => {
+  if (!d) return "—";
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes());
+};
+const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
+function dur(ms) {
+  if (ms < 0) ms = 0;
+  const m = Math.floor(ms / 60000);
+  if (m < 1) return "<1m";
+  const h = Math.floor(m / 60);
+  if (h < 1) return m + "m";
+  return h + "h" + String(m % 60).padStart(2, "0") + "m";
+}
+function parseWhen(s) {
+  if (s == null) return null;
+  const str = String(s).trim();
+  if (!str) return null;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return null; // 日期级精度不足（且会被按 UTC 解析出 8h 假差），不用于算时长
+  const hm2 = /^(\d{1,2}):(\d{2})$/.exec(str);
+  if (hm2) {
+    const now = new Date();
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate(), +hm2[1], +hm2[2], 0);
+    if (now - d > 12 * 3600000) d.setTime(d.getTime() + 86400000); // 已过近一整天 → 算明天
+    return d;
+  }
+  // 手工解析本地时间（内嵌引擎对无时区 ISO 串的 Date.parse 行为不一致）
+  const iso = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(str);
+  if (iso) return new Date(+iso[1], +iso[2] - 1, +iso[3], +iso[4], +iso[5], +(iso[6] ?? 0));
+  const d = new Date(str);
+  return isNaN(d.getTime()) ? null : d;
+}
+// owner 允许单一标识符（地址或名称）；容错解析 "名称 (地址)" 混排串。
+function ownerCandidates(owner) {
+  const str = String(owner ?? "").trim();
+  if (!str) return [];
+  const out = [str];
+  const paren = /\(([^)]+)\)/.exec(str);
+  if (paren && paren[1].trim()) out.push(paren[1].trim());
+  const first = str.split(/\s+/)[0];
+  if (first && first !== str) out.push(first);
+  return out;
+}
+function resolveOwner(owner, byAny) {
+  for (const c of ownerCandidates(owner)) {
+    const hit = byAny.get(c);
+    if (hit) return hit;
+  }
+  return null;
+}
+// 终端所在空间名：labels["herdr.space"] 是空间 ID，需经 spaces() 查名。
+function spaceNameOf(term, spaceList) {
+  const sid = term?.labels?.["herdr.space"];
+  if (!sid || !Array.isArray(spaceList)) return null;
+  const s = spaceList.find((sp) => sp.id === sid);
+  return s ? (s.name || null) : null;
+}
+
+export default class OrchBoard extends View {
+  init(_props, cx) {
+    this.boards = [];
+    this.scanErr = null;
+    this.scanning = false;
+    this.folded = new Set();
+    this.autoFolded = new Set();
+    try { this.changed = JSON.parse(localStorage.getItem("orchboard.changed") ?? "{}"); } catch { this.changed = {}; }
+    if (!this.changed || typeof this.changed !== "object") this.changed = {};
+    try { this.stepSeen = JSON.parse(localStorage.getItem("orchboard.stepseen") ?? "{}"); } catch { this.stepSeen = {}; }
+    if (!this.stepSeen || typeof this.stepSeen !== "object") this.stepSeen = {};
+    try { this.boardSeen = JSON.parse(localStorage.getItem("orchboard.boardseen") ?? "{}"); } catch { this.boardSeen = {}; }
+    if (!this.boardSeen || typeof this.boardSeen !== "object") this.boardSeen = {};
+    try { this.hidden = JSON.parse(localStorage.getItem("orchboard.hidden") ?? "{}"); } catch { this.hidden = {}; }
+    if (!this.hidden || typeof this.hidden !== "object") this.hidden = {};
+    try { this.summaryOpen = JSON.parse(localStorage.getItem("orchboard.summaryopen") ?? "false") === true; } catch { this.summaryOpen = false; }
+    try { this.showArchived = JSON.parse(localStorage.getItem("orchboard.showarchived") ?? "false") === true; } catch { this.showArchived = false; }
+    // 注册标题栏"看板"面板按钮（tabs-orch 按 workspace.panels 渲染 Files/Changes/看板）。
+    try {
+      const panels = shared("workspace.panels");
+      const list = Array.isArray(panels) ? panels : ["files", "changes"];
+      if (!list.includes("orchboard")) setShared("workspace.panels", list.concat(["orchboard"]));
+    } catch {}
+    cx.spawn(async (cx) => {
+      for (;;) {
+        await this.scan().catch(() => {});
+        cx.notify();
+        try { await watchFolder(home() + "/.opencode/orchestration"); } catch { return; }
+      }
+    });
+    cx.timer.every(15000, (cx) => { this.scan().then(() => cx.notify()).catch(() => {}); });
+  }
+
+  safeParse(s) {
+    try { return JSON.parse(stripBom(s)); } catch { return null; }
+  }
+
+  normalize(data, tag, mtime) {
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    const steps = (Array.isArray(data.steps) ? data.steps : []).map((s, i) => ({
+      id: s && s.id != null ? String(s.id) : String(i + 1),
+      title: s && s.title != null ? String(s.title) : "(未命名步骤)",
+      owner: s && s.owner != null ? String(s.owner) : null,
+      owner_role: s && s.owner_role != null ? String(s.owner_role) : "worker",
+      state: s && STEP_STATES.includes(s.state) ? s.state : "pending",
+      started_at: s && s.started_at != null ? String(s.started_at) : null,
+      finished_at: s && s.finished_at != null ? String(s.finished_at) : null,
+      eta: s && s.eta != null ? String(s.eta) : null,
+      note: s && s.note != null ? String(s.note) : "",
+    }));
+    const agentsList = (Array.isArray(data.agents) ? data.agents : []).filter((a) => a && a.address).map((a) => ({
+      address: String(a.address),
+      role: a.role != null ? String(a.role) : "worker",
+    }));
+    return {
+      tag: tag ?? "",
+      task: data.task != null ? String(data.task) : tag ?? "未命名编排",
+      repo: data.repo != null ? String(data.repo) : "",
+      space: data.space != null ? String(data.space) : "",
+      orchestrator: data.orchestrator != null ? String(data.orchestrator) : "",
+      started_at: data.started_at != null ? String(data.started_at) : null,
+      updated: data.updated != null ? String(data.updated) : "",
+      overall: data.overall != null ? String(data.overall) : "none",
+      overall_text: data.overall_text != null ? String(data.overall_text) : "",
+      escalate_at: data.escalate_at != null ? String(data.escalate_at) : null,
+      mtime: Number.isFinite(mtime) && mtime > 0 ? mtime : null,
+      steps,
+      agents: agentsList,
+    };
+  }
+
+  async scan() {
+    if (this.scanning) return;
+    this.scanning = true;
+    try {
+      const file = props()?.file;
+      if (file) {
+        const txt = (await readTextFile(file).catch(() => null)) ?? "";
+        const b = this.normalize(this.safeParse(txt), file);
+        this.boards = b ? [b] : [];
+        this.scanErr = b ? null : "status.json 不存在或不是 JSON 对象: " + file;
+        this.autoFold();
+        return;
+      }
+      const root = (home() + "/.opencode/orchestration").replace(/'/g, "''");
+      const ps = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
+        "$r = Get-ChildItem -LiteralPath '" + root + "' -Directory -ErrorAction SilentlyContinue | ForEach-Object { " +
+        "$f = Join-Path $_.FullName 'status.json'; if (Test-Path -LiteralPath $f) { @{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds } } }; " +
+        "$dirs = (Get-ChildItem -LiteralPath '" + root + "' -Directory -ErrorAction SilentlyContinue).Name; " +
+        "@{ dirs = @($dirs); rows = @($r) } | ConvertTo-Json -Depth 4 -Compress";
+      const r = await exec("powershell", ["-NoProfile", "-Command", ps]).catch(() => null);
+      if (!r || r.code !== 0) {
+        this.scanErr = r ? (r.stderr || "扫描失败") : "exec 不可用";
+        this.boards = [];
+        return;
+      }
+      this.scanErr = null;
+      let rows = [];
+      let dirNames = null; // null = 未确认拿到 dirs 数组（解析失败/旧形态）→ 跳过 prune，严禁全量误删
+      try {
+        const v = this.safeParse(r.stdout || "{}");
+        if (v && !Array.isArray(v) && typeof v === "object" && Array.isArray(v.dirs)) {
+          dirNames = v.dirs.filter((x) => x != null && x !== "").map(String);
+          rows = Array.isArray(v.rows) ? v.rows : v.rows ? [v.rows] : [];
+        } else {
+          rows = Array.isArray(v) ? v : v ? [v] : [];
+        }
+      } catch { rows = []; }
+      const hasJsonRows = rows.some((x) => x && x.json);
+      this.boards = rows.filter((x) => x && x.json).map((x) => this.normalize(this.safeParse(x.json), x.dir, x.mtime)).filter(Boolean);
+      this.boards.sort((a, b) =>
+        (PRIO[b.overall] ?? 0) - (PRIO[a.overall] ?? 0) ||
+        String(b.updated).localeCompare(String(a.updated)));
+      // 修剪守卫：dirs 数组缺失（null）跳过；目录清空却仍读到 status.json 行
+      // （枚举自相矛盾 = 瞬时失败，如 dirs=[null]）跳过。真空根（全删）正常清。
+      if (dirNames !== null && !(dirNames.length === 0 && hasJsonRows)) this.pruneStorage(dirNames);
+      this.autoFold();
+    } finally { this.scanning = false; }
+  }
+
+  autoFold() {
+    for (const b of this.boards) {
+      if (b.overall === "done" && !this.autoFolded.has(b.tag)) {
+        this.autoFolded.add(b.tag);
+        this.folded.add(b.tag);
+      }
+    }
+  }
+
+  // localStorage 修剪：tag 对应目录已不在编排根的条目清除（scan 成功后调用；
+  // dirNames 为编排根当前全部目录名）。orchboard.changed 终端地址键控，不动。
+  pruneStorage(dirNames) {
+    const live = new Set((dirNames ?? []).map(String));
+    const filt = (obj, tagOf) => {
+      const out = {};
+      let dirty = false;
+      for (const [k, v] of Object.entries(obj)) {
+        if (live.has(tagOf(k))) out[k] = v; else dirty = true;
+      }
+      return dirty ? out : null;
+    };
+    const s = filt(this.stepSeen, (k) => String(k).split("/")[0]);
+    const b = filt(this.boardSeen, (k) => k);
+    const h = filt(this.hidden, (k) => k);
+    if (s) { this.stepSeen = s; try { localStorage.setItem("orchboard.stepseen", JSON.stringify(s)); } catch {} }
+    if (b) { this.boardSeen = b; try { localStorage.setItem("orchboard.boardseen", JSON.stringify(b)); } catch {} }
+    if (h) { this.hidden = h; try { localStorage.setItem("orchboard.hidden", JSON.stringify(h)); } catch {} }
+  }
+
+  // "最后动静"取值链：updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
+  lastActivity(b) {
+    const u = parseWhen(b.updated);
+    if (u) return u.getTime();
+    let latest = null;
+    for (const s of b.steps) {
+      const f = parseWhen(s.finished_at);
+      if (f && (latest === null || f.getTime() > latest)) latest = f.getTime();
+    }
+    if (latest !== null) return latest;
+    if (b.mtime) return b.mtime;
+    const seen = this.boardSeen[b.tag];
+    return seen != null ? seen : null;
+  }
+
+  // 分档（每次渲染幂等计算，不持久化）：
+  //   null      正常
+  //   "lost"    未 done 且 >48h —— 失联标记（灰化 + chip + 警示行，仍显示在清单）
+  //   "exit"    done 且 >48h —— 退出 → 归档区
+  //   "exit-lost" 未 done 且 >14 天 —— 退出 → 归档区
+  classify(b, now) {
+    const last = this.lastActivity(b);
+    if (last == null) return null;
+    const since = now - last;
+    if (b.overall === "done") return since > EXIT_MS ? "exit" : null;
+    if (since > LOST_EXIT_MS) return "exit-lost";
+    if (since > LOST_MARK_MS) return "lost";
+    return null;
+  }
+
+  track(now) {
+    let dirty = false;
+    for (const a of agents()) {
+      const s = a.status === "done" ? "idle" : a.status;
+      const c = this.changed[a.address];
+      if (!c || c.s !== s) { this.changed[a.address] = { s, at: now }; dirty = true; }
+    }
+    if (dirty) { try { localStorage.setItem("orchboard.changed", JSON.stringify(this.changed)); } catch {} }
+  }
+  idleFor(addr, now) {
+    const c = this.changed[addr];
+    return c && c.s === "idle" ? now - c.at : 0;
+  }
+
+  // 步骤时长：active/blocked 优先用记录的 started_at（必须含时刻）；
+  // 日期级/缺失 → 本地首见观测估算（带 ~，诚实标注为估算）。
+  stepElapsed(b, s, now) {
+    if (s.state === "done") {
+      const a = parseWhen(s.started_at), f = parseWhen(s.finished_at);
+      return a && f && f >= a ? "耗时 " + dur(f - a) : "";
+    }
+    if (s.state !== "active" && s.state !== "blocked") return "";
+    const prefix = s.state === "blocked" ? "已阻塞 " : "已执行 ";
+    const start = parseWhen(s.started_at);
+    if (start) {
+      let diff = now - start;
+      if (diff < -60000) diff += 86400000; // 跨夜：HH:mm 被解析成今天未来时刻 → 实为昨天
+      return prefix + dur(diff);
+    }
+    const key = b.tag + "/" + s.id;
+    let at = this.stepSeen[key], seeded = false;
+    if (at == null) { at = now; this.stepSeen[key] = at; seeded = true; }
+    if (seeded) { try { localStorage.setItem("orchboard.stepseen", JSON.stringify(this.stepSeen)); } catch {} }
+    return "~" + prefix + dur(now - at);
+  }
+
+  // eta 支持：绝对时刻（HH:mm/完整时间戳）或时长式（"N 分钟" 相对 started_at 折算）。
+  etaTime(s) {
+    const direct = parseWhen(s.eta);
+    if (direct) return direct;
+    const m = /([0-9.]+)\s*(分钟|小时|h|m)/.exec(String(s.eta ?? ""));
+    if (m) {
+      const start = parseWhen(s.started_at);
+      if (start) return new Date(start.getTime() + Number(m[1]) * (m[2] === "小时" || m[2] === "h" ? 3600000 : 60000));
+    }
+    return null;
+  }
+
+  // 任务墙钟起点（三级降级）：顶层 started_at（含时刻）→ 最早可解析步骤 started_at
+  // → 本地首见观测（estimated=true，显示带 ~）。并行步骤永不相加。
+  taskStart(b, now) {
+    const direct = parseWhen(b.started_at);
+    if (direct) return { start: direct, estimated: false };
+    let earliest = null;
+    for (const s of b.steps) {
+      const t = parseWhen(s.started_at);
+      if (t && (earliest === null || t < earliest)) earliest = t;
+    }
+    if (earliest) return { start: earliest, estimated: false };
+    let seen = this.boardSeen[b.tag], seeded = false;
+    if (seen == null) { seen = now; this.boardSeen[b.tag] = seen; seeded = true; }
+    if (seeded) { try { localStorage.setItem("orchboard.boardseen", JSON.stringify(this.boardSeen)); } catch {} }
+    return { start: new Date(seen), estimated: true };
+  }
+
+  // 汇总面板迷你进度条：56×4 圆角槽，done 比例填充；blocked 步以提示色区分剩余段。
+  miniBar(t, doneN, blockedN, total) {
+    const w = 56;
+    const segs = [];
+    if (total > 0) {
+      const doneW = Math.round((doneN / total) * w);
+      if (doneW > 0) segs.push(div().w(doneW).h_full().flex_none().bg(t.done ?? t.dim));
+      // 组内存在 blocked 步时，done 段之后的剩余整段以 t.blocked 标红提示
+      if (blockedN > 0 && doneW < w) segs.push(div().w(w - doneW).h_full().flex_none().bg(t.blocked));
+    }
+    return h_flex().w(w).h(4).flex_none().rounded(2).overflow_hidden().bg(t.dim + "33").children(segs);
+  }
+
+  // 空间墙钟跨度（并行任务/编排不相加）：
+  //   未全 done → now − 组内最早 taskStart；全 done → 最早 taskStart → 最晚 finished_at。
+  //   最早起点来自估算（boardSeen 首见）时带 ~ 前缀。返回 null 表示组内无可算起点。
+  groupSpan(boards, now) {
+    let earliest = null, est = false;
+    for (const b of boards) {
+      const ts = this.taskStart(b, now);
+      const ms = ts.start.getTime();
+      if (earliest === null || ms < earliest) { earliest = ms; est = ts.estimated; }
+    }
+    if (earliest === null) return null;
+    const allDone = boards.length > 0 && boards.every((b) => b.overall === "done");
+    let end = null;
+    if (allDone) {
+      for (const b of boards) {
+        for (const s of b.steps) {
+          const f = parseWhen(s.finished_at);
+          if (f && (end === null || f.getTime() > end)) end = f.getTime();
+        }
+      }
+    }
+    return { span: (end ?? now) - earliest, est, allDone };
+  }
+
+  glyph(t, st) {
+    if (st === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
+    if (st === "blocked") return div().size(8).mt(4).flex_none().rounded(4).bg(t.blocked);
+    if (st === "done") return div().size(8).mt(4).flex_none().rounded(4).bg(t.done ?? t.dim);
+    if (st === "idle") return div().size(8).mt(4).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim);
+    return div().size(8).mt(4).flex_none().rounded(4).bg(t.dim + "55");
+  }
+
+  chip(t, text, color) {
+    return div().flex_none().px(6).h(18).rounded(5).bg(color + "26").text_size(10.5).font_semibold()
+      .text_color(color).flex().items_center().child(text);
+  }
+
+  stepGlyph(t, s) {
+    if (s.state === "done") return div().size(9).mt(4).flex_none().rounded(3).bg(t.done ?? t.dim);
+    if (s.state === "active") return svg("mods/workspace-chrome/spinner.svg").size(12).mt(3).flex_none().text_color(t.working).spin(900);
+    if (s.state === "blocked") return div().size(9).mt(4).flex_none().rounded(3).bg(t.blocked);
+    return div().size(9).mt(4).flex_none().rounded(3).border(1.5).border_color(t.dim + "88");
+  }
+
+  stepRow(t, b, s, byAny, now) {
+    const orchFallback = /^orchestrator$/i.test(s.owner ?? "") && b.orchestrator ? b.orchestrator : null;
+    const term = s.owner ? (resolveOwner(s.owner, byAny) ?? (orchFallback ? byAny.get(orchFallback) : null)) : null;
+    const live = term && term.state === "live";
+    const ownerSt = live ? (term.status ?? "unknown") : null;
+    const elapsed = this.stepElapsed(b, s, now);
+    const active = s.state === "active";
+    const addr = term ? (term.address ?? s.owner) : s.owner;
+
+    // 行2: 负责人 + 实时状态 + 时长 + turn（自然折行）
+    const line2 = [];
+    if (s.owner) line2.push("负责人: " + s.owner);
+    else line2.push("待派发");
+    if (live) line2.push(ownerSt === "working" ? "🔄 working" : ownerSt ?? "unknown");
+    if (!live && s.owner && (active || s.state === "blocked")) line2.push("负责人终端未找到");
+    const line2Parts = [
+      div().flex_none().text_size(11).text_color(!s.owner || !term ? t.dim : t.muted).child(line2.join(" · ")),
+      ...(elapsed ? [div().flex_none().text_size(11).text_color(active ? t.working : t.muted).child(elapsed)] : []),
+      ...(term && typeof term.turn === "number" ? [div().flex_none().text_size(11).text_color(t.dim).child("turn " + term.turn)] : []),
+    ];
+    const el2 = line2Parts.length > 1
+      ? h_flex().flex_1().gap(6).children(line2Parts)
+      : line2Parts[0];
+
+    // 行3: ETA（超时红标）+ note（折行）
+    const etaTime = active || s.state === "blocked" ? this.etaTime(s) : null;
+    const over = etaTime && now > etaTime;
+    const bits = [];
+    if (s.eta) bits.push(over ? "已超 ETA " + dur(now - etaTime) : "ETA " + s.eta);
+    if (s.note) bits.push(s.note);
+
+    return v_flex()
+      .id("step-" + b.tag + "-" + s.id)
+      .w_full().px(10).pt(5).pb(5).gap(2).rounded(8)
+      .when(active, (el) => el.bg(t.working + "14"))
+      .hover((el) => el.bg(t.hover))
+      .on_click(() => { if (term) run("terminal.peek", { terminal: addr }); })
+      .children([
+        h_flex().gap(8).children([
+          this.stepGlyph(t, s),
+          div().flex_1().text_size(12.5).text_color(active ? t.foreground : t.muted)
+            .when(active, (el) => el.font_semibold().text_color(t.foreground))
+            .child(s.id + ". " + s.title),
+          this.chip(t, s.owner_role, active ? t.working : t.muted),
+        ]),
+        el2,
+        ...(bits.length ? [div().flex_1().text_size(11).text_color(over ? t.blocked : t.muted).child(bits.join(" · "))] : []),
+      ]);
+  }
+
+  banner(t, b, byAny, spaceList, now, cx, opts = {}) {
+    const ro = opts.readonly === true; // 归档区只读横幅：无折叠交互
+    const lost = opts.cls === "lost";  // 失联标记：chip + 灰化
+    const manuallyHidden = !!this.hidden[b.tag];
+    const o = OVERALL[b.overall];
+    const label = o ? o.label : b.overall === "none" ? "无语义状态" : b.overall;
+    const c = ro ? t.dim : o ? (t[o.key] ?? t.dim) : t.dim;
+    const total = b.steps.length;
+    const doneN = b.steps.filter((s) => s.state === "done").length;
+    const blockedN = b.steps.filter((s) => s.state === "blocked").length;
+    const orch = b.orchestrator ? byAny.get(b.orchestrator) : null;
+    const orchAgent = b.orchestrator ? agents().find((a) => a.address === b.orchestrator) : null;
+    const orchSpace = spaceNameOf(orch, spaceList) ?? (orchAgent ? orchAgent.space_name : null);
+    // 任务墙钟时长（从该任务开始；并行步骤不相加）。
+    const ts = this.taskStart(b, now);
+    let taskDur;
+    if (b.overall === "done") {
+      let end = null;
+      for (const s of b.steps) {
+        const f = parseWhen(s.finished_at);
+        if (f && (end === null || f > end)) end = f;
+      }
+      taskDur = end ? (ts.estimated ? "~任务耗时 " : "任务耗时 ") + dur(end - ts.start)
+                    : "~任务已进行 " + dur(now - ts.start) + "（已完成）";
+    } else {
+      taskDur = (ts.estimated ? "~任务已进行 " : "任务已进行 ") + dur(now - ts.start);
+    }
+    const meta = [];
+    if (b.repo) meta.push(b.repo);
+    if (b.orchestrator) meta.push("编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : ""));
+    if (b.space && b.space !== orchSpace) meta.push("worker 空间 " + b.space);
+    meta.push(taskDur);
+    if (b.overall_text) meta.push(b.overall_text);
+    if (b.updated) meta.push("更新 " + b.updated);
+    const esc = parseWhen(b.escalate_at);
+    if (esc) meta.push("升级时限 " + hm(esc));
+    const folded = ro ? false : this.folded.has(b.tag);
+    const titleColor = ro ? t.dim : lost ? t.muted : t.foreground;
+    // ✕ 手动退出：只在 done / 失联标记横幅上（active 任务绝不显示）。
+    const canHide = !ro && (b.overall === "done" || lost);
+    const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+      .text_color(t.dim).flex().items_center()
+      .hover((el) => el.bg(t.hover)).child("✕")
+      .id("hide-" + b.tag)
+      .on_click((_e, icx) => {
+        icx.stop_propagation();
+        this.hidden[b.tag] = 1;
+        try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
+        icx.notify();
+      })] : [];
+    // ↩ 召回：归档区中被 ✕ 手动隐藏的行，点击清除手动隐藏（恢复按规则计算）。
+    const unhideBtn = ro && manuallyHidden ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+      .text_color(t.muted).flex().items_center()
+      .hover((el) => el.bg(t.hover)).child("↩")
+      .id("unhide-" + b.tag)
+      .on_click((_e, icx) => {
+        icx.stop_propagation();
+        delete this.hidden[b.tag];
+        try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
+        icx.notify();
+      })] : [];
+    const foldRow = h_flex().gap(8).items_center()
+      .when(!ro, (el) => el.id("fold-" + b.tag)
+        .on_click((_e, ccx) => { if (folded) this.folded.delete(b.tag); else this.folded.add(b.tag); ccx.notify(); })
+        .hover((el) => el.bg(t.hover)))
+      .rounded(6).px(2).py(1)
+      .children([
+        this.chip(t, label, c),
+        div().flex_none().text_size(13).font_bold().text_color(titleColor).child(b.task),
+        ...(lost && !ro ? [this.chip(t, "失联？", t.blocked)] : []),
+        ...(total ? [this.chip(t, doneN + "/" + total + " 步", ro || lost ? t.dim : t.muted)] : []),
+        ...(blockedN && !ro ? [this.chip(t, blockedN + " 项受阻", t.blocked)] : []),
+        div().flex_1(),
+        ...unhideBtn,
+        ...hideBtn,
+        ...(!ro ? [div().flex_none().text_size(11).text_color(t.dim).child(folded ? "展开 ▸" : "折叠 ▾")] : []),
+      ]);
+    return v_flex().w_full().gap(3).children([
+      foldRow,
+      ...(folded ? [] : [
+        div().flex_1().text_size(11).text_color(ro || lost ? t.dim : t.muted).child(meta.join(" · ") || "—"),
+      ]),
+    ]);
+  }
+
+  warnRows(t, b, byAny, now) {
+    const rows = [];
+    const activeSteps = b.steps.filter((s) => s.state === "active");
+    for (const s of activeSteps) {
+      const orchFallback = /^orchestrator$/i.test(s.owner ?? "") && b.orchestrator ? b.orchestrator : null;
+      const term = s.owner ? (resolveOwner(s.owner, byAny) ?? (orchFallback ? byAny.get(orchFallback) : null)) : null;
+      if (s.owner && !term) rows.push("第 " + s.id + " 步「" + s.title + "」负责人 " + s.owner + " 终端已结束或消失");
+      else if (s.owner && term && term.state === "live" && (term.status ?? "idle") === "idle" && this.idleFor(term.address ?? s.owner, now) > STALE_MS)
+        rows.push("第 " + s.id + " 步「" + s.title + "」负责人已 idle " + dur(this.idleFor(term.address ?? s.owner, now)) + " 而步骤仍在进行 → 核验产物并考虑 hc send 唤醒");
+      const etaTime = this.etaTime(s);
+      if (etaTime && now > etaTime) rows.push("第 " + s.id + " 步「" + s.title + "」已超 ETA " + dur(now - etaTime) + " → 核验进度或调整计划");
+    }
+    const escs = [b.escalate_at].concat(activeSteps.map((s) => s.escalate_at)).map(parseWhen).filter(Boolean).sort((x, y) => y - x);
+    if (b.overall !== "done" && escs.length && now > escs[0]) rows.push("已超升级时限 " + hm(escs[0]) + " → 按契约应升级用户");
+    return rows;
+  }
+
+  section(t, b, byAny, spaceList, now, cx) {
+    const cls = this.classify(b, now);
+    const folded = this.folded.has(b.tag);
+    const warns = folded ? [] : this.warnRows(t, b, byAny, now);
+    if (cls === "lost" && !folded) {
+      const last = this.lastActivity(b);
+      warns.push("距最后动静已 " + dur(now - last) + "（最后更新 " + (b.updated || "时间未知") + "）且编排未完成 → 编排者可能已失联，请人工核验，或 ✕ 手动退出");
+    }
+    return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
+      this.banner(t, b, byAny, spaceList, now, cx, { cls }),
+      ...(folded ? [] : b.steps.map((s) => this.stepRow(t, b, s, byAny, now))),
+      ...(warns.map((w) => v_flex().w_full().pt(2).children([
+        div().text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + w),
+      ]))),
+    ]);
+  }
+
+  groupHeader(t, gname, boards) {
+    return h_flex().w_full().gap(6).items_center().pt(4).children([
+      div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("空间 " + gname),
+      div().flex_none().text_size(11).text_color(t.dim).child(boards.length + " 个编排"),
+      div().flex_1().border_t(1).border_color(t.border),
+    ]);
+  }
+
+  // 汇总面板（A）：标题行之后固定显示、不随内容滚动；计数只统计未退出 boards。
+  // 全局行禁止总时长；折叠状态 localStorage orchboard.summaryopen，默认收起。
+  summaryPanel(t, groupList, now, cx) {
+    let tasks = 0, activeTasks = 0, activeSteps = 0;
+    for (const g of groupList) {
+      for (const b of g.boards) {
+        tasks++;
+        if (b.overall !== "done") activeTasks++;
+        activeSteps += b.steps.filter((s) => s.state === "active").length;
+      }
+    }
+    const head = h_flex().gap(8).items_center().w_full()
+      .id("summary-toggle")
+      .on_click((_e, ccx) => {
+        this.summaryOpen = !this.summaryOpen;
+        try { localStorage.setItem("orchboard.summaryopen", JSON.stringify(this.summaryOpen)); } catch {}
+        ccx.notify();
+      })
+      .hover((el) => el.bg(t.hover)).rounded(6).px(4).py(1)
+      .children([
+        div().flex_none().text_size(11.5).font_semibold().text_color(t.foreground)
+          .child("📊 " + groupList.length + " 个空间 · " + tasks + " 个任务（" + activeTasks + " 进行中）· " + activeSteps + " 步进行中"),
+        div().flex_1(),
+        div().flex_none().text_size(11).text_color(t.dim).child(this.summaryOpen ? "收起 ▾" : "展开 ▸"),
+      ]);
+    // 展开时每空间一行，行序 = C 的空间排序；420px 面板宽：空间名 flex_1 可折行，
+    // 数值段 flex_none。done 空间（组内全部 done）整行灰化，时长文案改"总跨度"。
+    const rows = this.summaryOpen ? groupList.map((g) => {
+      let doneN = 0, totalN = 0, blockedN = 0, runN = 0;
+      for (const b of g.boards) {
+        for (const s of b.steps) {
+          totalN++;
+          if (s.state === "done") doneN++;
+          else if (s.state === "blocked") blockedN++;
+          else if (s.state === "active") runN++;
+        }
+      }
+      const dimmed = g.tier === 1;
+      const base = dimmed ? t.dim : t.muted;
+      const span = this.groupSpan(g.boards, now);
+      const durText = span
+        ? (span.est ? "~" : "") + (span.allDone ? "总跨度 " : "已进行 ") + dur(span.span)
+        : "—";
+      return h_flex().gap(8).items_center().w_full()
+        .id("sum-" + g.gname)
+        .px(4).py(1).rounded(6)
+        .children([
+          div().flex_1().min_w(0).text_size(11).text_color(base).child(g.gname),
+          div().flex_none().text_size(11).text_color(base).child(g.boards.length + " 任务"),
+          ...(totalN > 0 ? [
+            this.miniBar(t, doneN, blockedN, totalN),
+            div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(doneN + "/" + totalN + " 步"),
+          ] : []),
+          ...(runN > 0 ? [div().flex_none().text_size(10.5).text_color(t.working).child("进行中 " + runN)] : []),
+          div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(durText),
+        ]);
+    }) : [];
+    return v_flex().w_full().p(10).gap(4).rounded(10).bg(t.popover).children([head, ...rows]);
+  }
+
+  // 归档区（B）：固定在所有组之后，不参与排序。开关 localStorage
+  // orchboard.showarchived 默认关；开启后展示灰化只读横幅（只 banner 不渲染
+  // 步骤与警示）；被 ✕ 手动隐藏的行额外带 ↩ 召回（banner 内实现）。
+  archivedBlock(t, archived, byAny, spaceList, now, cx) {
+    if (!archived.length) return [];
+    const head = h_flex().w_full().gap(6).items_center().pt(4)
+      .id("arch-toggle")
+      .on_click((_e, ccx) => {
+        this.showArchived = !this.showArchived;
+        try { localStorage.setItem("orchboard.showarchived", JSON.stringify(this.showArchived)); } catch {}
+        ccx.notify();
+      })
+      .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
+      .children([
+        div().flex_none().text_size(11).font_semibold().text_color(t.dim).child("已归档 " + archived.length),
+        div().flex_none().text_size(10.5).text_color(t.dim).child(this.showArchived ? "收起 ▾" : "展开 ▸"),
+        div().flex_1().border_t(1).border_color(t.border),
+      ]);
+    const rows = this.showArchived
+      ? archived.map((b) => v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover)
+          .children([this.banner(t, b, byAny, spaceList, now, cx, { readonly: true })]))
+      : [];
+    return [head, ...rows];
+  }
+
+  fallback(t, now) {
+    const list = terminals().filter((x) => x.state === "live" && (x.status || x.agent));
+    const rows = list.length ? list.map((x) => this.objectiveRow(t, x, now)) :
+      [div().w_full().text_size(12).text_color(t.muted)
+        .child("编排根下还没有 status.json —— 编排代理按 herdr.md「编排账本与状态视图」条款维护任务清单后，这里显示语义看板")];
+    return [v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
+      div().w_full().text_size(12).text_color(t.muted).child("暂无语义状态 · 以下为全部 live 代理（仅客观状态）"),
+      ...rows,
+    ])];
+  }
+
+  objectiveRow(t, x, now) {
+    const live = x.state === "live";
+    const st = live ? (x.status ?? "unknown") : null;
+    const bits = [];
+    if (live && st === "idle" && this.idleFor(x.address, now) > 0) bits.push("idle " + dur(this.idleFor(x.address, now)));
+    if (typeof x.turn === "number") bits.push("turn " + x.turn);
+    if (x.where) bits.push(x.where);
+    return h_flex()
+      .id("obj-" + x.address)
+      .w_full().px(10).pt(5).pb(5).gap(8).rounded(8)
+      .hover((el) => el.bg(t.hover))
+      .on_click(() => { if (live) run("terminal.peek", { terminal: x.address }); })
+      .children([
+        this.glyph(t, st),
+        v_flex().flex_1().gap(2).children([
+          h_flex().gap(6).items_center().children([
+            this.chip(t, x.agent ?? x.program?.name ?? "agent", t.working),
+            div().flex_1().text_size(12.5).font_semibold().text_color(t.foreground)
+              .child(x.address + (x.name ? " · " + clean(x.name) : "")),
+          ]),
+          div().flex_1().text_size(11).text_color(t.muted).child(bits.join(" · ") || "—"),
+        ]),
+      ]);
+  }
+
+  render(cx) {
+    const t = theme();
+    const now = Date.now();
+    const all = terminals();
+    const spaceList = spaces();
+    this.track(now);
+    const byAny = new Map();
+    for (const x of all) {
+      byAny.set(x.address, x);
+      if (x.name) byAny.set(x.name, x);
+    }
+    // 退出机制分档：未退出 → 清单与汇总；done>48h / 失联>14 天 / ✕ 手动隐藏 → 归档区。
+    const activeBoards = [];
+    const archivedBoards = [];
+    for (const b of this.boards) {
+      const cls = this.classify(b, now);
+      if (this.hidden[b.tag] || cls === "exit" || cls === "exit-lost") archivedBoards.push(b);
+      else activeBoards.push(b);
+    }
+    // 按工作空间分组（worker 派发空间 → 回退编排者实况空间 → 未标注），
+    // 只由未退出 boards 构建；组间不跨空间求和；组内编排顺序沿用 boards 排序。
+    const groups = new Map();
+    for (const b of activeBoards) {
+      const orch = b.orchestrator ? byAny.get(b.orchestrator) : null;
+      const g = b.space || spaceNameOf(orch, spaceList) || "未标注空间";
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(b);
+    }
+    // 空间排序：第一档（组内含未 done 任务）恒在最前 → 档内按加入锚点倒序
+    // （新加入的空间在上）。锚点 = 组内最早 taskStart 三级降级返回值（任务
+    // 生命周期内恒定，列表不跳动；禁止用 updated/mtime 等易变值排序）。
+    const groupList = [];
+    for (const [gname, boards] of groups) {
+      const tier = boards.some((b) => b.overall !== "done") ? 0 : 1;
+      let anchor = null;
+      for (const b of boards) {
+        const ms = this.taskStart(b, now).start.getTime();
+        if (anchor === null || ms < anchor) anchor = ms;
+      }
+      groupList.push({ gname, boards, tier, anchor: anchor ?? 0 });
+    }
+    groupList.sort((x, y) => (x.tier - y.tier) || (y.anchor - x.anchor));
+    const sections = [];
+    for (const g of groupList) {
+      sections.push(this.groupHeader(t, g.gname, g.boards));
+      for (const b of g.boards) sections.push(this.section(t, b, byAny, spaceList, now, cx));
+    }
+    // 汇总面板：scanErr 或无未退出空间（全零行无意义）时整个不渲染。
+    const showSummary = !this.scanErr && groupList.length > 0;
+    const body = [
+      ...(this.scanErr ? [div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr)] : []),
+      ...(sections.length ? sections : this.fallback(t, now)),
+      ...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx),
+    ];
+    return v_flex().w_full().h_full().min_h(0).p(12).gap(10).bg(t.canvas).children([
+      h_flex().gap(8).items_center().children([
+        div().flex_none().text_size(12).font_bold().text_color(t.foreground).child("编排看板"),
+        div().flex_1().text_size(11).text_color(t.dim)
+          .child("清单: ~/.opencode/orchestration/*/status.json（派发前写全计划，勾步带时间戳）· 客观: hc 实时 · 点步骤跳负责人终端"),
+      ]),
+      ...(showSummary ? [this.summaryPanel(t, groupList, now, cx)] : []),
+      v_flex().id("board-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(10).children(body),
+    ]);
+  }
+}
