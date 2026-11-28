@@ -206,7 +206,7 @@ permissions:
     `{"task", "repo", "space", "orchestrator", "started_at", "updated",
     "overall", "overall_text", "escalate_at",
     "steps":[{"id", "title", "owner", "owner_role", "state", "started_at",
-    "finished_at", "eta", "note"}]}`。
+    "finished_at", "eta", "note", "contract"}]}`。
     - `steps[].state` 四值：`pending`（未开始）/ `active`（当前正在做，
       同一时刻至多一两项，必带 `started_at`）/ `done`（完成，`note` 记
       证据如 commit hash，带 `started_at`/`finished_at`）/ `blocked`
@@ -232,6 +232,10 @@ permissions:
       done 编排自动折叠，点横幅展开。
     - `agents[]` 可选补充元数据，看板不再单独渲染代理卡片
       （代理以"负责人"身份内嵌在步骤行上）。
+    - `steps[].contract` 可选：该步骤派发给 worker 的契约文件名（相对编排根，
+      如 `20 最终方案.md`，纯文件名不含路径）——看板步骤行显示「📄 契约」
+      直达文档弹窗；契约本来就落在编排根，派发时顺手写上文件名即可，
+      未写则看板的「📄 文档」列表兜底。
   - 每次状态转移顺手给相关终端打语义标签：`hc label <t> phase=<短词>`（如
     `phase=等worker回报`、`phase=后台重采`），agent 列表与 `hc ls` 即带阶段。
   - **收尾归档**：编排转 `done` 且迟到回报窗口过后（约 1 小时），编排者把整个

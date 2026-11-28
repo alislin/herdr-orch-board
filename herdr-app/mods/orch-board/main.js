@@ -24,7 +24,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared } from "herdr";
+import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared, openOverlay } from "herdr";
 
 // active 步骤的 owner idle 超过 20 分钟 → 疑似停滞告警。
 const STALE_MS = 20 * 60 * 1000;
@@ -45,20 +45,23 @@ const STEP_STATES = ["pending", "active", "done", "blocked"];
 
 // ---- 远端机器扫描 ----
 // Windows 扫描脚本：本地与远端共用（root 由 $HOME 解析——远端落到那台机器的
-// 家目录，本地同路径）。输出 {dirs, rows:[{dir, json, mtime}]}。
+// 家目录，本地同路径）。输出 {root, dirs, rows:[{dir, json, mtime, docs}]}；
+// docs = 该编排目录第一层 *.md 清单（契约/账本，看板「📄 文档」弹窗的数据源）。
 const PS_SCAN = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " +
   "$root = Join-Path (Join-Path $HOME '.opencode') 'orchestration'; " +
   "$r = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { " +
-  "$f = Join-Path $_.FullName 'status.json'; if (Test-Path -LiteralPath $f) { @{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds } } }; " +
+  "$f = Join-Path $_.FullName 'status.json'; if (Test-Path -LiteralPath $f) { " +
+  "$ds = Get-ChildItem -LiteralPath $_.FullName -File -Filter *.md -ErrorAction SilentlyContinue | ForEach-Object { @{ name = $_.Name; mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds; size = $_.Length } }; " +
+  "@{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds; docs = @($ds) } } }; " +
   "$dirs = (Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue).Name; " +
-  "@{ dirs = @($dirs); rows = @($r) } | ConvertTo-Json -Depth 4 -Compress";
-// POSIX 扫描脚本：输出与 PS 同构的 {dirs, rows}。status.json 内容 base64 编码
-// （字母表即 JSON 安全字符，免转义；macOS/BusyBox base64 默认折行 → tr 除换行；
-// 无 base64 命令时回退 openssl；mtime 秒 → 毫秒）。目录名剥离引号/反斜杠，
-// 防止编排目录名破坏 JSON 结构。
+  "@{ root = $root; dirs = @($dirs); rows = @($r) } | ConvertTo-Json -Depth 4 -Compress";
+// POSIX 扫描脚本：输出与 PS 同构的 {root, dirs, rows}。status.json 内容 base64
+// 编码（字母表即 JSON 安全字符，免转义；macOS/BusyBox base64 默认折行 → tr 除
+// 换行；无 base64 命令时回退 openssl；mtime 秒 → 毫秒）。目录名与文档名剥离
+// 引号/反斜杠，防止破坏 JSON 结构。docs = 目录第一层 *.md 清单。
 const SH_SCAN = `root="$HOME/.opencode/orchestration"
-[ -d "$root" ] || { printf '{"dirs":[],"rows":[]}'; exit 0; }
-printf '{"dirs":['
+[ -d "$root" ] || { printf '{"root":"","dirs":[],"rows":[]}'; exit 0; }
+printf '{"root":"%s","dirs":[' "$root"
 sep=1
 for e in "$root"/*; do
   [ -d "$e" ] || continue
@@ -79,7 +82,18 @@ for e in "$root"/*; do
   elif command -v openssl >/dev/null 2>&1; then b=$(openssl base64 -A < "$f")
   else b=""; fi
   if [ "$sep" = 1 ]; then sep=0; else printf ','; fi
-  printf '{"dir":"%s","json":"%s","mtime":%s}' "$n" "$b" "$m"
+  printf '{"dir":"%s","json":"%s","mtime":%s,"docs":[' "$n" "$b" "$m"
+  sep2=1
+  for g in "$e"/*.md; do
+    [ -f "$g" ] || continue
+    dn=$(basename "$g" | tr -d '"\\\\')
+    dm=$(stat -c %Y "$g" 2>/dev/null || stat -f %m "$g" 2>/dev/null || echo 0)
+    dm=$((dm * 1000))
+    ds=$(wc -c < "$g" | tr -d ' ')
+    if [ "$sep2" = 1 ]; then sep2=0; else printf ','; fi
+    printf '{"name":"%s","mtime":%s,"size":%s}' "$dn" "$dm" "$ds"
+  done
+  printf ']}'
 done
 printf ']}\n'`;
 // UTF-16LE base64：PowerShell -EncodedCommand 投递用（经 cmd 入口时避开其
@@ -137,14 +151,18 @@ const hm = (d) => {
   const p = (n) => String(n).padStart(2, "0");
   return p(d.getHours()) + ":" + p(d.getMinutes());
 };
+// 时刻短显示（Date）：当天 HH:mm，跨天 M-d HH:mm。
+function whenShortDate(d) {
+  const now = new Date();
+  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+  return sameDay ? hm(d) : (d.getMonth() + 1) + "-" + d.getDate() + " " + hm(d);
+}
 // 时间戳短格式：当天显示 HH:mm，跨天显示 M-d HH:mm（完整 ISO 串在窄面板太长）。
 // 解析失败原样返回（不虚构时刻）。
 function whenShort(s) {
   const d = parseWhen(s);
   if (!d) return String(s ?? "");
-  const now = new Date();
-  const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  return sameDay ? hm(d) : (d.getMonth() + 1) + "-" + d.getDate() + " " + hm(d);
+  return whenShortDate(d);
 }
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").trim();
 function dur(ms) {
@@ -272,6 +290,10 @@ export default class OrchBoard extends View {
     this.remoteBoards = new Map();
     this.machineShell = new Map();
     this.machineErr = new Map();
+    // 文档弹窗辅助：machineRoots 机器 → 远端编排根绝对路径（扫描带回，弹窗
+    // 拼文档路径用）；docListOpen 卡片上展开的「📄 文档」列表（内存态，不持久化）。
+    this.machineRoots = new Map();
+    this.docListOpen = new Set();
     // 注册标题栏"看板"面板按钮（tabs-orch 按 workspace.panels 渲染 Files/Changes/看板）。
     try {
       const panels = shared("workspace.panels");
@@ -304,6 +326,7 @@ export default class OrchBoard extends View {
       finished_at: s && s.finished_at != null ? String(s.finished_at) : null,
       eta: s && s.eta != null ? String(s.eta) : null,
       note: s && s.note != null ? String(s.note) : "",
+      contract: s && s.contract != null ? String(s.contract) : null,
     }));
     const agentsList = (Array.isArray(data.agents) ? data.agents : []).filter((a) => a && a.address).map((a) => ({
       address: String(a.address),
@@ -374,8 +397,9 @@ export default class OrchBoard extends View {
   parseRows(out, machine, b64json) {
     let rows = [];
     let dirNames = null;
+    let v = null;
     try {
-      const v = this.safeParse(out || "{}");
+      v = this.safeParse(out || "{}");
       if (v && !Array.isArray(v) && typeof v === "object" && Array.isArray(v.dirs)) {
         dirNames = v.dirs.filter((x) => x != null && x !== "").map(String);
         rows = Array.isArray(v.rows) ? v.rows : v.rows ? [v.rows] : [];
@@ -386,9 +410,13 @@ export default class OrchBoard extends View {
     const hasJson = rows.some((x) => x && x.json);
     const tag = (d) => (machine ? machine + "/" + d : String(d));
     const boards = rows.filter((x) => x && x.json)
-      .map((x) => this.normalize(this.safeParse(b64json ? b64Utf8(x.json) : x.json), tag(x.dir), x.mtime, machine ?? null))
+      .map((x) => {
+        const b = this.normalize(this.safeParse(b64json ? b64Utf8(x.json) : x.json), tag(x.dir), x.mtime, machine ?? null);
+        if (b) b.docs = Array.isArray(x.docs) ? x.docs : [];
+        return b;
+      })
       .filter(Boolean);
-    return { boards, dirNames, hasJson };
+    return { boards, dirNames, hasJson, root: v && typeof v.root === "string" ? v.root : null };
   }
 
   // 远端扫描调度：machines() 枚举，仅 layout:"ready" 纳入；离线/加载中的机器
@@ -429,6 +457,7 @@ export default class OrchBoard extends View {
       // 修剪守卫同本地：dirs 缺失跳过；目录清空却仍读到行（自相矛盾）跳过。
       if (parsed.dirNames !== null && !(parsed.dirNames.length === 0 && parsed.hasJson))
         liveBySource.set(name, new Set(parsed.dirNames.map((d) => name + "/" + d)));
+      if (parsed.root) this.machineRoots.set(name, parsed.root); // 弹窗读远端文档用
       this.remoteBoards.set(name, parsed.boards);
       this.machineErr.delete(name);
     } catch (e) {
@@ -685,6 +714,12 @@ export default class OrchBoard extends View {
       div().flex_none().text_size(11).text_color(!s.owner || !term ? t.dim : t.muted).child(line2.join(" · ")),
       ...(elapsed ? [div().flex_none().text_size(11).text_color(active ? t.working : t.muted).child(elapsed)] : []),
       ...(term && typeof term.turn === "number" ? [div().flex_none().text_size(11).text_color(t.dim).child("turn " + term.turn)] : []),
+      ...(s.contract ? [h_flex().flex_none().items_center().rounded(4).px(4)
+        .id("ct-" + b.tag + "-" + s.id)
+        .on_mouse_down("left", (e, cx) => cx.stop_propagation())
+        .on_click((_e, ccx) => this.openDoc(b, s.contract))
+        .hover((el) => el.bg(t.hover))
+        .child(div().text_size(11).text_color(t.muted).child("📄 契约"))] : []),
     ];
     const el2 = line2Parts.length > 1
       ? h_flex().flex_1().gap(6).children(line2Parts)
@@ -834,6 +869,56 @@ export default class OrchBoard extends View {
     return rows;
   }
 
+  // 打开契约/账本文档弹窗：本地路径 = home 拼；远端 = 扫描带回的机器编排根拼
+  // （readTextFile 经机器通道读）。name 校验为纯文件名防路径注入。同一编排用
+  // 同一 key → 弹窗替换不叠加、位置记忆。
+  openDoc(b, name) {
+    const tag = String(b.tag ?? "");
+    const i = tag.indexOf("/");
+    const machine = b.machine ?? null;
+    const dir = i >= 0 ? tag.slice(i + 1) : tag;
+    if (!name || /[\\/]/.test(name) || name === "." || name === "..") return;
+    let path = null;
+    if (machine) {
+      const root = this.machineRoots.get(machine);
+      if (!root) return;
+      path = root.replace(/[\\/]+$/, "") + "/" + dir + "/" + name;
+    } else {
+      path = home().replace(/[\\/]+$/, "") + "/.opencode/orchestration/" + dir + "/" + name;
+    }
+    openOverlay({ mod: "doc-view", kind: "window", width: 780, height: 0.9,
+      key: "doc-" + tag + "/" + name,
+      props: { path, on: machine, title: name, machine } });
+  }
+
+  // 「📄 文档」入口 + 紧凑文件列表（status.md 账本置顶；点文件名经 openDoc
+  // 弹窗查看——内容不在看板内展开，布局不受文档影响）。列表展开为内存态。
+  docBlock(t, b) {
+    const docs = [...(b.docs ?? [])].sort((x, y) =>
+      ((y.name === "status.md") - (x.name === "status.md")) || ((y.mtime ?? 0) - (x.mtime ?? 0)));
+    const open = this.docListOpen.has(b.tag);
+    const head = h_flex().gap(6).items_center().pt(2)
+      .id("docs-" + b.tag)
+      .on_click((_e, ccx) => { if (open) this.docListOpen.delete(b.tag); else this.docListOpen.add(b.tag); ccx.notify(); })
+      .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
+      .children([
+        div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("📄 文档 " + docs.length),
+        div().flex_none().text_size(10.5).text_color(t.dim).child(open ? "收起 ▾" : "展开 ▸"),
+      ]);
+    const rows = open ? docs.map((d, i) => h_flex().gap(8).items_center().w_full().px(6).py(1).rounded(6)
+        .id("doc-" + b.tag + "-" + i)
+        .on_mouse_down("left", (e, cx) => cx.stop_propagation())
+        .on_click((_e, ccx) => this.openDoc(b, d.name))
+        .hover((el) => el.bg(t.hover))
+        .children([
+          div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate()
+            .child((d.name === "status.md" ? "📋 " : "📄 ") + d.name),
+          div().flex_none().text_size(10.5).text_color(t.dim).child(d.mtime > 0 ? whenShortDate(new Date(d.mtime)) : "—"),
+          ...(d.size > 0 ? [div().flex_none().text_size(10.5).text_color(t.dim).child(Math.max(1, Math.round(d.size / 1024)) + " KB")] : []),
+        ])) : [];
+    return [head, ...rows];
+  }
+
   section(t, b, byAny, spaceList, now, cx, ready, known) {
     const cls = this.classify(b, now);
     const folded = this.folded.has(b.tag);
@@ -844,6 +929,7 @@ export default class OrchBoard extends View {
     }
     return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
       this.banner(t, b, byAny, spaceList, now, cx, { cls }),
+      ...(!folded && b.docs && b.docs.length ? this.docBlock(t, b) : []),
       ...(folded ? [] : b.steps.map((s) => this.stepRow(t, b, s, byAny, now, ready, known))),
       ...(warns.map((w) => v_flex().w_full().pt(2).children([
         div().text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + w),

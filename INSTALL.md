@@ -10,6 +10,7 @@
 | 路径 | 作用 |
 |------|------|
 | `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 + 远端机器编排统一显示 |
+| `herdr-app/mods/doc-view/` | 契约/账本文档查看弹窗（看板「📄 文档」入口打开） |
 | `herdr-app/mods/tabs-orch/` | 顶栏"看板"按钮 + 全局面板记忆（tabs 克隆 mod） |
 | `herdr-app/layouts/orch.json` | orch 编排工作区布局 |
 | `optional/herdr.md` | 编排契约（可选，仅本机要跑编排时安装，见步骤 4） |
@@ -46,6 +47,7 @@
      `mods/changes` 等原版文件——本包不含它们，若发现任何会覆盖它们的情况
      立即停止并报告。
    - 包内 `herdr-app/mods/orch-board` → 本机 `<herdr-app>/mods/orch-board`
+   - 包内 `herdr-app/mods/doc-view` → 本机 `<herdr-app>/mods/doc-view`
    - 包内 `herdr-app/mods/tabs-orch` → 本机 `<herdr-app>/mods/tabs-orch`
    - 包内 `herdr-app/layouts/orch.json` → 本机 `<herdr-app>/layouts/orch.json`
 4. **可选安装**：仅当本机要**跑编排**（作为编排者维护 `~/.opencode/orchestration/*/status.json`）
@@ -53,9 +55,11 @@
    `%USERPROFILE%\.config\opencode\agents\herdr.md`（已存在则先按步骤 3 方式备份）。
    纯看板机器跳过本步。是否安装以用户在步骤 2 的许可为准。
 5. **校验**：cd 到本机 herdr-app 目录后运行
-   `herdr-app check mods/orch-board`（**必须带 mods/ 前缀**，短名会报 "does not exist"；
+   `herdr-app check mods/orch-board` 与 `herdr-app check mods/doc-view`
+   （**必须带 mods/ 前缀**，短名会报 "does not exist"；
    相对路径按当前工作目录解析，**必须在 herdr-app 主目录下运行**），
-   确认输出含 `check passed: mods/orch-board`。末尾可能有
+   确认输出含 `check passed: mods/orch-board` 与 `check passed: mods/doc-view`。
+   末尾可能有
    `WARN ... mod exec'd powershell` 属预期（mod 初始化真实 exec powershell）。
 6. **激活**：`herdr-app do layout.switch --name orch`。
    回退通道：`herdr-app do layout.switch --name main`（原布局完好保留，随时可回）。
@@ -72,6 +76,8 @@
      单机扫描失败时面板出现「主机 <机器> 扫描失败」错误行且不影响其它机器
    - 远端机器上有独立编排者时：其编排（status.json 在远端编排根）同样进
      本机看板，横幅带「主机 <机器>」
+   - 编排目录下有契约 md 时：卡片显示「📄 文档 N」，展开列表后点文件名
+     弹出独立窗口显示内容（超宽自动换行）；「在编辑器打开」仅本地文档有
    - 若顶栏只有 Files / Changes（旧版 tabs-orch 残留，或 `workspace.panels`
      共享状态被 `app.reset` 等重置）：运行下面两条命令选中看板子页并显示面板，
      触发 orch-board mod 实例化并注册按钮（注册持久，仅需执行一次）：
