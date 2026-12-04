@@ -112,7 +112,8 @@ TUI 新会话的模型优先按"目录 + agent 上次选择"的记忆取值，�
 - 派发与归属验证（三步，全链路已实测）：worker 启动**不带 `--prompt`**——
   TUI 启动模型按目录记忆、不可预测，必须先就绪、按「模型配置」表切模型、
   核对页脚，再经 `hc send --wait` 投递首个任务（对已就绪 idle 的 TUI，
-  send 可靠送达；启动期的 send 仍禁止，见「worker 启动序列」）。
+  send 可靠送达，但每次投递都须按「投递确认」核验；启动期的 send 仍禁止，
+  见「worker 启动序列」）。
   - 步骤一，建编排空间（每次编排一次，若尚未建）：返回 JSON 取 `space` id；
     首个 tab 是默认 shell 副产品，留着不影响。
     `herdr-app do space.new --name <task>-agents --folder <repo> --focus false`
@@ -162,7 +163,22 @@ TUI 新会话的模型优先按"目录 + agent 上次选择"的记忆取值，�
      「切换后页脚必须显示」的文本。切换失败重试至多 2 次，仍失败 →
      `hc kill <t>` 并向用户说明，**禁止让 worker 带启动默认模型开工**；
      页脚若为 `opencode/*-free` 免费兜底模型同样停止并说明（免费模型无法胜任交付任务）。
-  4. 投递首个任务：`hc send --wait <t> '阅读并执行编排契约 <绝对路径>'`。
+  4. settle：页脚核对通过后 `Start-Sleep -Seconds 2` 再投递——给 TUI 关闭
+     选择器后的重绘/焦点过渡留时间。这是对"不要 sleep 或轮询"规则的唯一
+     例外：仅限 UI 过渡、上限 3 秒，绝不用于等待 worker。
+  5. 投递首个任务：`hc send --wait <t> '阅读并执行编排契约 <绝对路径>'`，
+     结果按「投递确认」核验通过才算派发完成。
+- **投递确认**（所有 `hc send --wait` 适用，首个任务必须逐条执行）：
+  - `started: true` 才算送达，随后按「等待」条款看本轮完成。
+  - `started: false`（`reason: not_started`）→ 先 `hc get <t> --json` +
+    `hc read <t> --lines 0` 看清现场，再分流：
+    - 输入框里有刚投的文本但未提交 → `hc keys <t> enter` 提交，再 `hc wait <t>`；
+    - `status` 为 `blocked`（有对话框）→ 按"worker 显示 blocked"条款应答后重发；
+    - 输入框为空且 `turn` 未推进 → 消息确实未达，**重发一次**（仅一次）；
+    - `turn` 已推进 / 屏幕已在处理 → 消息已达，**禁止重发**（避免重复派活）。
+  - 重发后仍 `not_started` → `hc kill <t>` 新 tab 重派；并把现场证据
+    （`hc get` 的 `status`/`status_ms`、屏幕内容、`hc --version`）记入账本
+    `note`，便于事后定位环境差异。
 - 契约回报条款（每份契约必须包含，逐字写入）：worker 完成或卡住时，运行
   `hc send <orchestrator 地址> "<结论摘要>"` 回报（你派发时把自己的
   `$env:HC_TERMINAL_ID` 值写进契约）；长答案写入文件并只回报路径。
@@ -287,8 +303,8 @@ TUI 新会话的模型优先按"目录 + agent 上次选择"的记忆取值，�
   结论转述进编排记录/汇报文本，用户不看 tab 也能掌握结果。
 - 续聊（修订/复审/追问）：`hc send --wait <t> "<内容>"`——它自带等待，
   返回 `started: true` 且内嵌结果 `turn` 推进 + `status: idle` 即本轮完成，
-  保留上下文、不重开 tab。`send --wait` 返回 `not_started` 表示尚未开始处理，
-  先 `hc read <t>` 看清再决定，不要盲目重发（消息可能已到达）。
+  保留上下文、不重开 tab。返回 `not_started` 时按「投递确认」分流处理，
+  不凭猜测盲目重发。
 - **多轮讨论模式**（设计/评审类任务）：角色 worker 跨轮复用
   （planner/designer 记得自己方案的细节，reviewer 记得自己提过的意见），
   每轮用 `hc send --wait` 投递增量指令。worker 之间**不直接对话**：
