@@ -14,9 +14,13 @@
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
 //   waiting-user / wrapping-up / 失联标记视为暂停——时长冻结到「最后动静」，
 //   不再随墙钟跳动；分组按工作空间（worker 派发空间），组头不跨编排求和。
+// 卡头两行: 行 1 = 状态 chip + 任务名 + ⚠N(red 告警数) + ✕/↩ + ▾（折叠态只
+//   此行）；行 2 = 项目 · 步 N/M · 已进行 · 更新 [受阻 K] [失联]，hover 出位置
+//   全文 tooltip；done 步骤默认折叠为「✓ 已完成 N 步 ▸」（内存态，B4）。
 // 告警两级: red（⚠ 加粗）= 负责人终端消失 / 已超升级时限 / 失联；amber（•）=
 //   已超 ETA。owner idle 不再告警——步骤行 2 显示灰色「空闲 Xm」提示（B7）。
-// 汇总面板: 顶部固定可折叠，只统计未退出 boards；空间内并行任务不相加（墙钟跨度）。
+// 汇总面板: 顶部固定可折叠，只统计未退出 boards；头行告警计数优先
+//   （⚠ 需关注 / 进行中 / 等用户），每空间 1 行（归属 · 空间名 主机 bar D/T ⚠N）。
 // 退出机制: 视图层隐藏（mod 不删不移磁盘文件）——done >48h / 失联(未 done)
 //   >48h 标记、>14 天退出，✕ 手动退出；归档区可召回。最后动静取值链:
 //   updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
@@ -302,6 +306,8 @@ export default class OrchBoard extends View {
     // 拼文档路径用）；docListOpen 卡片上展开的「📄 文档」列表（内存态，不持久化）。
     this.machineRoots = new Map();
     this.docListOpen = new Set();
+    // done 步骤折叠展开态（B4）：内存态不持久化，默认全部收起。
+    this.doneOpen = new Set();
     // 第 0 步探测（B7 / P1-12，纯观测不改行为，内存态不落盘）：since 数值性、
     // 渲染恢复（面板隐藏 ≥5 分钟后 render 是否被调用）、隐藏窗口内 timer 触发数。
     this.probe = { sinceNum: 0, sinceNull: 0, sinceSeen: false, ticks: 0,
@@ -712,36 +718,6 @@ export default class OrchBoard extends View {
     return this.classify(b, now) === "lost";
   }
 
-  // 空间墙钟跨度（并行任务/编排不相加）：
-  //   组内有任务在跑（未 done 且非暂停）→ now − 组内最早 taskStart，实时；
-  //   组内全部完成或暂停 → 最早 taskStart → 组内最晚终点（done 用最晚
-  //   finished_at，其余用最后动静），冻结不再随墙钟跳。
-  //   最早起点来自估算（boardSeen 首见）时带 ~ 前缀。返回 null 表示组内无可算起点。
-  groupSpan(boards, now) {
-    let earliest = null, est = false;
-    for (const b of boards) {
-      const ts = this.taskStart(b, now);
-      const ms = ts.start.getTime();
-      if (earliest === null || ms < earliest) { earliest = ms; est = ts.estimated; }
-    }
-    if (earliest === null) return null;
-    const running = boards.some((b) => b.overall !== "done" && !this.taskPaused(b, now));
-    const allDone = boards.length > 0 && boards.every((b) => b.overall === "done");
-    let end = null;
-    if (!running) {
-      for (const b of boards) {
-        let t = null;
-        for (const s of b.steps) {
-          const f = parseWhen(s.finished_at);
-          if (f && (t === null || f.getTime() > t)) t = f.getTime();
-        }
-        if (t === null) t = this.lastActivity(b);
-        if (t !== null && (end === null || t > end)) end = t;
-      }
-    }
-    return { span: (end ?? now) - earliest, est, allDone };
-  }
-
   glyph(t, st) {
     if (st === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900);
     if (st === "blocked") return div().size(8).mt(4).flex_none().rounded(4).bg(t.blocked);
@@ -751,7 +727,7 @@ export default class OrchBoard extends View {
   }
 
   chip(t, text, color) {
-    return div().flex_none().px(6).h(18).rounded(5).bg(color + "26").text_size(10.5).font_semibold()
+    return div().flex_none().px(6).h(18).rounded(5).bg(color + "26").text_size(11).font_semibold()
       .text_color(color).flex().items_center().child(text);
   }
 
@@ -775,28 +751,36 @@ export default class OrchBoard extends View {
     // 主机离线由组头横幅统一警示（N-7 去重），步骤行不再重复「主机 X 离线」。
     const boardOffline = !!b.machine && ready && !ready.has(b.machine);
 
-    // 行2: 负责人 + 实时状态 + 时长 + turn（自然折行）
-    const line2 = [];
-    if (s.owner) line2.push("负责人: " + s.owner);
-    else line2.push("待派发");
-    // owner idle 不在此处显示：下方独立灰色「空闲 Xm」元素（waiting-task 的长任务
-    // 在后台跑，owner idle 是预期，不提示；超阈值且子终端在干活也不提示）。
+    // owner idle 提示（B7）：waiting-task 的长任务在后台跑，owner idle 是预期，
+    // 不提示；超阈值且子终端在干活也不提示（宁漏报不误报）。
     const idleMs = live && ownerSt === "idle" && b.overall !== "waiting-task"
       ? this.idleFor(term.address ?? s.owner, now) : 0;
     const showIdle = idleMs > 0 && !(idleMs > STALE_MS && this.childWorking(term.address ?? s.owner));
-    if (live && ownerSt !== "idle") line2.push(ownerSt === "working" ? "🔄 working" : ownerSt ?? "unknown");
+    // 状态词中文（B9）：working→🔄 工作中 / idle→空闲 Xm / blocked→受阻 /
+    // done→完成 / 其余→未知；waiting-task 的 idle 不显示。
+    let stWord = null;
+    if (live) {
+      if (ownerSt === "working") stWord = "🔄 工作中";
+      else if (ownerSt === "idle") stWord = showIdle ? "空闲 " + dur(idleMs) : null;
+      else if (ownerSt === "blocked") stWord = "受阻";
+      else if (ownerSt === "done") stWord = "完成";
+      else stWord = "未知";
+    }
+
+    // 行2: 负责人 · 角色 · 状态词 · 主机 · 时长 · 契约（flex_wrap 装不下即折行，
+    // 不再溢出裁切）；turn N 与空闲说明、完整 owner 地址合并进行 2 tooltip。
+    const line2 = [];
+    if (s.owner) line2.push("负责人: " + s.owner);
+    else line2.push("待派发");
+    line2.push(s.owner_role || "worker"); // role 去 chip，行内灰字（B4/B9）
     if (wm && live && !String(s.owner).startsWith(wm + "/")) line2.push("主机 " + wm);
     if (!live && s.owner && (active || s.state === "blocked") && !boardOffline)
       line2.push("负责人终端未找到");
     const line2Parts = [
       div().flex_none().text_size(11).text_color(!s.owner || !term ? t.dim : t.muted).child(line2.join(" · ")),
+      // 空闲提示（B7）：灰色短词，完整说明并入行 2 tooltip。
+      ...(stWord ? [div().flex_none().text_size(11).text_color(t.dim).child(stWord)] : []),
       ...(elapsed ? [div().flex_none().text_size(11).text_color(active ? t.working : t.muted).child(elapsed)] : []),
-      // 空闲提示（B7）：任何 idle owner 均显示灰色「空闲 Xm」，完整说明挂 tooltip；
-      // 取代原「疑似停滞」告警行（超 20 分钟不再有额外告警）。
-      ...(showIdle ? [div().flex_none().text_size(11).text_color(t.dim)
-        .tooltip("负责人空闲 " + dur(idleMs) + "，步骤仍标 active → 可能已完成待记账")
-        .child("空闲 " + dur(idleMs))] : []),
-      ...(term && typeof term.turn === "number" ? [div().flex_none().text_size(11).text_color(t.dim).child("turn " + term.turn)] : []),
       ...(s.contract ? [h_flex().flex_none().items_center().rounded(4).px(4)
         .id("ct-" + b.tag + "-" + s.id)
         .on_mouse_down("left", (e, cx) => cx.stop_propagation())
@@ -804,9 +788,16 @@ export default class OrchBoard extends View {
         .hover((el) => el.bg(t.hover))
         .child(div().text_size(11).text_color(t.muted).child("📄 契约"))] : []),
     ];
-    const el2 = line2Parts.length > 1
-      ? h_flex().flex_1().gap(6).children(line2Parts)
+    // 行 2 tooltip（r-2）：合并 B4/B6/B7 三项——turn N · 空闲时长与说明 · 完整 owner 地址。
+    const tipBits = [];
+    if (term && typeof term.turn === "number") tipBits.push("turn " + term.turn);
+    if (showIdle) tipBits.push("负责人空闲 " + dur(idleMs) + (idleMs > STALE_MS ? "，可能已完成待记账" : ""));
+    if (s.owner && addr) tipBits.push(String(addr));
+    const tip = tipBits.join(" · ");
+    let el2 = line2Parts.length > 1
+      ? h_flex().flex_1().min_w(0).gap(6).flex_wrap().children(line2Parts)
       : line2Parts[0];
+    if (el2 && tip) el2 = el2.tooltip(tip);
 
     // 行3: ETA（超时红标）+ note（折行）
     const etaTime = active || s.state === "blocked" ? this.etaTime(s) : null;
@@ -824,10 +815,10 @@ export default class OrchBoard extends View {
       .children([
         h_flex().gap(8).children([
           this.stepGlyph(t, s),
-          div().flex_1().text_size(12.5).text_color(active ? t.foreground : t.muted)
+          // 标题单行截断（B4）；role chip 移除，角色在行 2 行内灰字。
+          div().flex_1().min_w(0).text_size(12).text_color(active ? t.foreground : t.muted).truncate()
             .when(active, (el) => el.font_semibold().text_color(t.foreground))
             .child(s.id + ". " + s.title),
-          this.chip(t, s.owner_role, active ? t.working : t.muted),
         ]),
         el2,
         ...(bits.length ? [div().flex_1().text_size(11).text_color(over ? t.blocked : t.muted).child(bits.join(" · "))] : []),
@@ -837,6 +828,7 @@ export default class OrchBoard extends View {
   banner(t, b, byAny, spaceList, now, cx, opts = {}) {
     const ro = opts.readonly === true; // 归档区只读横幅：无折叠交互
     const lost = opts.cls === "lost";  // 失联标记：chip + 灰化
+    const alertCount = opts.alertCount ?? 0; // red 告警条数（折叠态 ⚠ N 仍显示）
     const manuallyHidden = !!this.hidden[b.tag];
     const o = OVERALL[b.overall];
     const label = o ? o.label : b.overall === "none" ? "无语义状态" : b.overall;
@@ -865,22 +857,25 @@ export default class OrchBoard extends View {
     } else {
       taskDur = (ts.estimated ? "~任务已进行 " : "任务已进行 ") + dur(now - ts.start);
     }
-    // meta 分三段渲染（420px 窄面板防混排折行）：位置行（单行截断）/
-    // 时间行（单行截断，updated 用短时刻）/ 描述行（overall_text，允许折行）。
-    const whereMeta = [];
-    if (b.repo) whereMeta.push(b.repo);
-    if (b.machine) whereMeta.push("主机 " + b.machine);
-    if (b.orchestrator) whereMeta.push("编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : ""));
-    if (b.space && b.space !== orchSpace) whereMeta.push("worker 空间 " + b.space);
-    const whenMeta = [taskDur];
-    if (b.updated) whenMeta.push("更新 " + whenShort(b.updated));
-    const esc = parseWhen(b.escalate_at);
-    if (esc) whenMeta.push("升级时限 " + hm(esc));
+    // 位置信息（B3）：全文（repo 完整路径 · 主机 · 编排者 · worker 空间）挂
+    // 卡头行 2 的 tooltip；展开态的短版位置行（repo 末 1-2 段）由 section 渲染
+    // 在步骤清单之后；卡头不再重复「worker 空间」（组头已有）。升级时限不再
+    // 常驻显示——超限由 red 告警提示。
+    const whereFull = [
+      b.repo || null,
+      b.machine ? "主机 " + b.machine : null,
+      b.orchestrator ? "编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : "") : null,
+      b.space && b.space !== orchSpace ? "worker 空间 " + b.space : null,
+    ].filter(Boolean).join(" · ");
     const folded = ro ? false : this.folded.has(b.tag);
     const titleColor = ro ? t.dim : lost ? t.muted : t.foreground;
-    // 主空间归属（B1 三态，render 已算好挂 b.mainSpace）：确证 → 正常 chip；
-    // 推导（repo 末段兜底）→ dim 灰字无底色，与确证视觉可辨；无 → 不显示。
+    // 项目段（B1/B2 三态）：确证 → chip；推导（repo 末段兜底）→ dim 灰字无底色，
+    // 与确证视觉可辨；repo 空 → 「未标注」dim（仅活动清单显示一次，全卡不重复；
+    // 归档区 repo 空不显示——C5）。
     const mainSpace = b.mainSpace ?? null;
+    const projEl = mainSpace && mainSpace.verified ? this.chip(t, mainSpace.name, ro ? t.dim : t.muted)
+      : mainSpace ? div().flex_none().text_size(11).text_color(t.dim).child(mainSpace.name)
+      : (!ro && !b.repo ? div().flex_none().text_size(11).text_color(t.dim).child("未标注") : null);
     // ✕ 手动退出：只在 done / 失联标记横幅上（active 任务绝不显示）。
     const canHide = !ro && (b.overall === "done" || lost);
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
@@ -904,33 +899,35 @@ export default class OrchBoard extends View {
         try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
         icx.notify();
       })] : [];
-    const foldRow = h_flex().gap(8).items_center()
+    // 行 1：[状态 chip] 任务名(flex_1) [⚠ N] [✕/↩] [▾]。折叠态只显示本行，
+    // ⚠ N（red 告警条数，0 不显示）仍可见（N-5：折叠不丢告警）。
+    const headRow = h_flex().gap(8).items_center()
       .when(!ro, (el) => el.id("fold-" + b.tag)
         .on_click((_e, ccx) => { if (folded) this.folded.delete(b.tag); else this.folded.add(b.tag); ccx.notify(); })
         .hover((el) => el.bg(t.hover)))
       .rounded(6).px(2).py(1)
       .children([
         this.chip(t, label, c),
-        ...(mainSpace && mainSpace.verified ? [this.chip(t, mainSpace.name, ro ? t.dim : t.muted)] : []),
-        ...(mainSpace && !mainSpace.verified ? [div().flex_none().text_size(11).text_color(t.dim).child(mainSpace.name)] : []),
         div().flex_1().min_w(0).text_size(13).font_bold().text_color(titleColor).truncate().child(b.task),
-        ...(lost && !ro ? [this.chip(t, "失联？", t.blocked)] : []),
-        ...(total ? [this.chip(t, doneN + "/" + total + " 步", ro || lost ? t.dim : t.muted)] : []),
-        ...(blockedN && !ro ? [this.chip(t, blockedN + " 项受阻", t.blocked)] : []),
+        ...(!ro && alertCount > 0 ? [div().flex_none().text_size(12).font_semibold().text_color(t.blocked).child("⚠ " + alertCount)] : []),
         ...unhideBtn,
         ...hideBtn,
-        ...(!ro ? [div().flex_none().text_size(11).text_color(t.dim).child(folded ? "展开 ▸" : "折叠 ▾")] : []),
+        ...(!ro ? [div().flex_none().text_size(11).text_color(t.dim).child(folded ? "▸" : "▾")] : []),
       ]);
-    return v_flex().w_full().gap(3).children([
-      foldRow,
-      ...(folded ? [] : [
-        div().flex_1().min_w(0).text_size(11).text_color(ro || lost ? t.dim : t.muted).truncate()
-          .child(whereMeta.join(" · ") || "—"),
-        div().flex_1().min_w(0).text_size(11).text_color(ro || lost ? t.dim : t.muted).truncate()
-          .child(whenMeta.join(" · ")),
-        ...(b.overall_text ? [div().flex_1().text_size(11).text_color(ro || lost ? t.dim : t.muted).child(b.overall_text)] : []),
-      ]),
-    ]);
+    // 行 2：项目 · 步 N/M · 已进行 · 更新 [受阻 K 红字] [失联 红字]；hover 出
+    // 位置全文 tooltip（B3）。归档区只读行同样显示（归属一律 dim——C5）。
+    const metaColor = ro || lost ? t.dim : t.muted;
+    const metaRow = h_flex().gap(6).items_center().min_w(0)
+      .when(whereFull, (el) => el.tooltip(whereFull))
+      .children([
+        ...(projEl ? [projEl] : []),
+        ...(total ? [div().flex_none().text_size(11).text_color(metaColor).child(doneN + "/" + total + " 步")] : []),
+        div().flex_none().text_size(11).text_color(metaColor).child(taskDur),
+        ...(b.updated ? [div().flex_none().text_size(11).text_color(metaColor).child("更新 " + whenShort(b.updated))] : []),
+        ...(blockedN && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("受阻 " + blockedN)] : []),
+        ...(lost && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("失联")] : []),
+      ]);
+    return v_flex().w_full().gap(2).children([headRow, metaRow]);
   }
 
   // 告警行，返回 { level: "red" | "amber", text }[]（B6 结构化）：
@@ -994,7 +991,7 @@ export default class OrchBoard extends View {
       .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
       .children([
         div().flex_none().text_size(11).font_semibold().text_color(t.muted).child("📄 文档 " + docs.length),
-        div().flex_none().text_size(10.5).text_color(t.dim).child(open ? "收起 ▾" : "展开 ▸"),
+        div().flex_none().text_size(11).text_color(t.dim).child(open ? "收起 ▾" : "展开 ▸"),
       ]);
     const rows = open ? docs.map((d, i) => h_flex().gap(8).items_center().w_full().px(6).py(1).rounded(6)
         .id("doc-" + b.tag + "-" + i)
@@ -1004,29 +1001,63 @@ export default class OrchBoard extends View {
         .children([
           div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate()
             .child((d.name === "status.md" ? "📋 " : "📄 ") + d.name),
-          div().flex_none().text_size(10.5).text_color(t.dim).child(d.mtime > 0 ? whenShortDate(new Date(d.mtime)) : "—"),
-          ...(d.size > 0 ? [div().flex_none().text_size(10.5).text_color(t.dim).child(Math.max(1, Math.round(d.size / 1024)) + " KB")] : []),
+          div().flex_none().text_size(11).text_color(t.dim).child(d.mtime > 0 ? whenShortDate(new Date(d.mtime)) : "—"),
+          ...(d.size > 0 ? [div().flex_none().text_size(11).text_color(t.dim).child(Math.max(1, Math.round(d.size / 1024)) + " KB")] : []),
         ])) : [];
     return [head, ...rows];
   }
 
+  // 位置行小字（B3，展开态）：repo 只显示末 1-2 段，repo 空时省略该段（不在
+  // 此重复行 2 的「未标注」）；全文（完整路径 · 主机 · 编排者 · worker 空间）
+  // 在卡头行 2 的 tooltip；worker 空间组头已有，不再在此重复。
+  whereFoot(t, b, byAny, spaceList) {
+    const orch = b.orchestrator ? byAny.get(b.orchestrator) : null;
+    const orchAgent = b.orchestrator ? agents().find((a) => a.address === b.orchestrator) : null;
+    const orchSpace = spaceNameOf(orch, spaceList) ?? (orchAgent ? orchAgent.space_name : null);
+    const segs = String(b.repo ?? "").split(/[\\/]/).filter(Boolean);
+    const repoShort = segs.length > 2 ? segs.slice(-2).join("/") : segs.join("/");
+    const bits = [];
+    if (repoShort) bits.push(repoShort);
+    if (b.machine) bits.push("主机 " + b.machine);
+    if (b.orchestrator) bits.push("编排者 " + b.orchestrator + (orchSpace ? "（" + orchSpace + "）" : ""));
+    if (!bits.length) return [];
+    return [div().flex_1().min_w(0).text_size(11).text_color(t.dim).truncate().child(bits.join(" · "))];
+  }
+
   section(t, b, byAny, spaceList, now, cx, ready, known) {
-    const cls = this.classify(b, now);
     const folded = this.folded.has(b.tag);
-    const warns = folded ? [] : this.warnRows(t, b, byAny, now, ready, known);
-    if (cls === "lost" && !folded) {
-      const last = this.lastActivity(b);
-      warns.push({ level: "red", text: "距最后动静已 " + dur(now - last) + "（最后更新 " + (b.updated || "时间未知") + "）且编排未完成 → 编排者可能已失联，请人工核验，或 ✕ 手动退出" });
-    }
+    const cls = b.cls != null ? b.cls : this.classify(b, now);
+    // 告警（B5）：render 已统一计算挂 b.warns（warnRows + 失联行），这里只读
+    // ——折叠只隐藏不重算；banner 的 ⚠ N 用全量 red 条数（折叠态也可见）。
+    const warns = folded ? [] : (b.warns ?? []);
+    const redN = (b.warns ?? []).filter((w) => w.level === "red").length;
     // 告警区紧贴卡头之下（B6 上移）：red = t.blocked 加粗 ⚠；amber = t.ansi3 常规字重 •。
     const warnEls = warns.map((w) => w.level === "red"
       ? div().w_full().pt(2).text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + w.text)
       : div().w_full().pt(2).text_size(11).text_color(t.ansi3).child("• " + w.text));
+    // done 步骤折叠（B4）：默认只显示一行「✓ 已完成 N 步 ▸」，点开才渲染 done
+    // 步骤（内存态，不持久化）；清单主体只渲染 pending/active/blocked。
+    const doneSteps = folded ? [] : b.steps.filter((s) => s.state === "done");
+    const openSteps = folded ? [] : b.steps.filter((s) => s.state !== "done");
+    const doneOpen = this.doneOpen.has(b.tag);
+    const doneFold = (!folded && doneSteps.length) ? [h_flex().gap(6).items_center()
+      .id("donefold-" + b.tag)
+      .on_click((_e, ccx) => { if (doneOpen) this.doneOpen.delete(b.tag); else this.doneOpen.add(b.tag); ccx.notify(); })
+      .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
+      .child(div().flex_none().text_size(11).font_semibold().text_color(t.done ?? t.dim)
+        .child(doneOpen ? "✓ 已完成 " + doneSteps.length + " 步 ▾" : "✓ 已完成 " + doneSteps.length + " 步 ▸"))] : [];
     return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
-      this.banner(t, b, byAny, spaceList, now, cx, { cls }),
+      this.banner(t, b, byAny, spaceList, now, cx, { cls, alertCount: redN }),
       ...warnEls,
+      // 编排者状态说明（原卡头描述行移入卡体；单行截断不再撑高——V-6）。
+      ...(!folded && b.overall_text ? [div().flex_1().min_w(0).text_size(11).text_color(cls === "lost" ? t.dim : t.muted).truncate().child(b.overall_text)] : []),
+      ...doneFold,
+      ...(doneOpen ? doneSteps.map((s) => this.stepRow(t, b, s, byAny, now, ready, known)) : []),
+      ...openSteps.map((s) => this.stepRow(t, b, s, byAny, now, ready, known)),
+      // 位置行小字（B3）：步骤清单之后、文档行之前。
+      ...(!folded ? this.whereFoot(t, b, byAny, spaceList) : []),
+      // 文档入口（B8）：移到卡片底部单行；折叠态不渲染。
       ...(!folded && b.docs && b.docs.length ? this.docBlock(t, b) : []),
-      ...(folded ? [] : b.steps.map((s) => this.stepRow(t, b, s, byAny, now, ready, known))),
     ]);
   }
 
@@ -1039,15 +1070,18 @@ export default class OrchBoard extends View {
     ]);
   }
 
-  // 汇总面板（A）：标题行之后固定显示、不随内容滚动；计数只统计未退出 boards。
-  // 全局行禁止总时长；折叠状态 localStorage orchboard.summaryopen，默认收起。
+  // 汇总面板（B5 告警优先）：头行「⚠ 需关注 N · 进行中 N · 等用户 N」（需关注
+  // = 含 ≥1 条 red 告警的编排数；不再显示「步进行中」）；展开后每空间 1 行：
+  // 归属 · 空间名 主机（纯文本） [bar] D/T [⚠N]，不再显示「已进行」时长。
+  // 折叠状态 localStorage orchboard.summaryopen，默认收起。计数只统计未退出 boards。
   summaryPanel(t, groupList, now, cx) {
-    let tasks = 0, activeTasks = 0, activeSteps = 0;
+    let tasks = 0, activeTasks = 0, waitUser = 0, focusN = 0;
     for (const g of groupList) {
       for (const b of g.boards) {
         tasks++;
         if (b.overall !== "done") activeTasks++;
-        activeSteps += b.steps.filter((s) => s.state === "active").length;
+        if (b.overall === "waiting-user") waitUser++;
+        if ((b.warns ?? []).some((w) => w.level === "red")) focusN++;
       }
     }
     const head = h_flex().gap(8).items_center().w_full()
@@ -1059,51 +1093,40 @@ export default class OrchBoard extends View {
       })
       .hover((el) => el.bg(t.hover)).rounded(6).px(4).py(1)
       .children([
-        div().flex_none().text_size(11.5).font_semibold().text_color(t.foreground)
-          .child("📊 " + groupList.length + " 个空间 · " + tasks + " 个任务（" + activeTasks + " 进行中）· " + activeSteps + " 步进行中"),
+        div().flex_none().text_size(12).font_semibold().text_color(t.foreground)
+          .child("📊 " + groupList.length + " 个空间 · ⚠ 需关注 " + focusN + " · 进行中 " + activeTasks + " · 等用户 " + waitUser),
         div().flex_1(),
         div().flex_none().text_size(11).text_color(t.dim).child(this.summaryOpen ? "收起 ▾" : "展开 ▸"),
       ]);
-    // 展开时每空间一组两行（420px 窄面板防折行）：行1 = 空间名（truncate 单行，
-    // 永不折行）+ 机器 chip；行2 = 任务数 + miniBar + 步数 + 进行中 + 时长
-    // （右对齐）。done 空间（组内全部 done）整行灰化，时长文案改"总跨度"。
+    // 展开时每空间 1 行（B5）：空间名（flex_1 truncate，永不折行）+ 主机纯文本
+    // + miniBar + D/T + ⚠N（组 red 条数，0 不显示）。done 空间整行灰化。
     const rows = this.summaryOpen ? groupList.map((g) => {
-      let doneN = 0, totalN = 0, blockedN = 0, runN = 0;
+      let doneN = 0, totalN = 0, blockedN = 0;
       for (const b of g.boards) {
         for (const s of b.steps) {
           totalN++;
           if (s.state === "done") doneN++;
           else if (s.state === "blocked") blockedN++;
-          else if (s.state === "active") runN++;
         }
       }
       const dimmed = g.tier === 1;
+      const ms = g.mainSpace;
       const base = dimmed ? t.dim : t.muted;
-      const span = this.groupSpan(g.boards, now);
-      const durText = span
-        ? (span.est ? "~" : "") + (span.allDone ? "总跨度 " : "已进行 ") + dur(span.span)
-        : "—";
-      return v_flex().gap(2).w_full()
+      return h_flex().gap(6).items_center().w_full()
         .id("sum-" + (g.machine ? g.machine + "/" : "") + g.gname)
         .px(4).py(1).rounded(6)
         .children([
-          h_flex().gap(6).items_center().w_full().children([
-            // 组级归属（C4 两态）：确证 → muted；推导 → dim；无 → 仅空间名。
-            div().flex_1().min_w(0).text_size(11)
-              .text_color(g.mainSpace ? (g.mainSpace.verified ? t.muted : t.dim) : base).truncate()
-              .child(g.mainSpace ? g.mainSpace.name + " · " + g.gname : g.gname),
-            ...(g.machine ? [this.chip(t, g.machine, t.dim)] : []),
-          ]),
-          h_flex().gap(8).items_center().w_full().children([
-            div().flex_none().text_size(10.5).text_color(base).child(g.boards.length + " 任务"),
-            ...(totalN > 0 ? [
-              this.miniBar(t, doneN, blockedN, totalN),
-              div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(doneN + "/" + totalN + " 步"),
-            ] : []),
-            ...(runN > 0 ? [div().flex_none().text_size(10.5).text_color(t.working).child("进行中 " + runN)] : []),
-            div().flex_1(),
-            div().flex_none().text_size(10.5).text_color(dimmed ? t.dim : t.muted).child(durText),
-          ]),
+          // 归属 · 空间名（C4/B5 两态着色：确证 muted，推导 dim，无 → base）。
+          div().flex_1().min_w(0).text_size(11)
+            .text_color(ms ? (ms.verified ? t.muted : t.dim) : base).truncate()
+            .child(ms ? ms.name + " · " + g.gname : g.gname),
+          // 主机为纯文本（P2-13，不再用 chip）。
+          ...(g.machine ? [div().flex_none().text_size(11).text_color(t.dim).child(g.machine)] : []),
+          ...(totalN > 0 ? [
+            this.miniBar(t, doneN, blockedN, totalN),
+            div().flex_none().text_size(11).text_color(dimmed ? t.dim : t.muted).child(doneN + "/" + totalN),
+          ] : []),
+          ...(g.alerts && g.alerts.red > 0 ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + g.alerts.red)] : []),
         ]);
     }) : [];
     return v_flex().w_full().p(10).gap(4).rounded(10).bg(t.popover).children([head, ...rows]);
@@ -1124,7 +1147,7 @@ export default class OrchBoard extends View {
       .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
       .children([
         div().flex_none().text_size(11).font_semibold().text_color(t.dim).child("已归档 " + archived.length),
-        div().flex_none().text_size(10.5).text_color(t.dim).child(this.showArchived ? "收起 ▾" : "展开 ▸"),
+        div().flex_none().text_size(11).text_color(t.dim).child(this.showArchived ? "收起 ▾" : "展开 ▸"),
         div().flex_1().border_t(1).border_color(t.border),
       ]);
     const rows = this.showArchived
@@ -1164,10 +1187,11 @@ export default class OrchBoard extends View {
           h_flex().gap(6).items_center().children([
             this.chip(t, x.agent ?? x.program?.name ?? "agent", t.working),
             ...(wm ? [this.chip(t, wm, t.dim)] : []),
-            div().flex_1().text_size(12.5).font_semibold().text_color(t.foreground)
+            div().flex_1().text_size(12).font_semibold().text_color(t.foreground)
               .child(x.address + (x.name ? " · " + clean(x.name) : "")),
           ]),
-          div().flex_1().text_size(11).text_color(t.muted).child(bits.join(" · ") || "—"),
+          div().flex_1().min_w(0).text_size(11).text_color(t.muted).truncate()
+            .child(bits.join(" · ") || "—"),
         ]),
       ]);
   }
@@ -1201,11 +1225,21 @@ export default class OrchBoard extends View {
     const archivedBoards = [];
     for (const b of this.boards) {
       b.mainSpace = mainSpaceOf(b, spaceList, workerByMachine); // 唯一调用点（含归档，与 b.docs 同模式）
-      const cls = this.classify(b, now);
-      if (this.hidden[b.tag] || cls === "exit" || cls === "exit-lost") archivedBoards.push(b);
+      b.cls = this.classify(b, now); // 分档结果挂板，section / warn 计算复用
+      if (this.hidden[b.tag] || b.cls === "exit" || b.cls === "exit-lost") archivedBoards.push(b);
       else activeBoards.push(b);
     }
     const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name).filter(Boolean));
+    // 告警统一计算（B5）：对每个未退出 board 算 b.warns（warnRows + 失联行），
+    // section / 汇总面板只读——折叠隐藏时不重算，面板与卡片口径一致。
+    for (const b of activeBoards) {
+      const ws = this.warnRows(t, b, byAny, now, ready, known);
+      if (b.cls === "lost") {
+        const last = this.lastActivity(b);
+        ws.push({ level: "red", text: "距最后动静已 " + dur(now - last) + "（最后更新 " + (b.updated || "时间未知") + "）且编排未完成 → 编排者可能已失联，请人工核验，或 ✕ 手动退出" });
+      }
+      b.warns = ws;
+    }
     // 按工作空间分组（worker 派发空间 → 回退编排者实况空间 → 未标注），
     // 分组键 = 机器 × 空间（不同机器的同名空间不合并），只由未退出 boards
     // 构建；组间不跨空间求和；组内编排顺序沿用 boards 排序。
@@ -1235,7 +1269,10 @@ export default class OrchBoard extends View {
       let gMain = null;
       if (!owners.some((o) => !o) && new Set(owners.map((o) => o.name)).size === 1)
         gMain = { name: owners[0].name, verified: owners.every((o) => o.verified) };
-      groupList.push({ machine: g.machine, gname: g.gname, mainSpace: gMain, boards: g.boards, tier, anchor: anchor ?? 0 });
+      // 组级告警计数（B5）：red / amber 条数，汇总面板「⚠ N」与「需关注」用。
+      let redN = 0, amberN = 0;
+      for (const x of g.boards) for (const w of (x.warns ?? [])) { if (w.level === "red") redN++; else amberN++; }
+      groupList.push({ machine: g.machine, gname: g.gname, mainSpace: gMain, alerts: { red: redN, amber: amberN }, boards: g.boards, tier, anchor: anchor ?? 0 });
     }
     groupList.sort((x, y) => (x.tier - y.tier) || (y.anchor - x.anchor));
     const sections = [];
