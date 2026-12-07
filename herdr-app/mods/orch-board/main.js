@@ -14,7 +14,8 @@
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
 //   waiting-user / wrapping-up / 失联标记视为暂停——时长冻结到「最后动静」，
 //   不再随墙钟跳动；分组按工作空间（worker 派发空间），组头不跨编排求和。
-// 告警（仅 active 步骤）: owner 终端消失 / idle 超阈值 / 已超 ETA / 已超升级时限。
+// 告警两级: red（⚠ 加粗）= 负责人终端消失 / 已超升级时限 / 失联；amber（•）=
+//   已超 ETA。owner idle 不再告警——步骤行 2 显示灰色「空闲 Xm」提示（B7）。
 // 汇总面板: 顶部固定可折叠，只统计未退出 boards；空间内并行任务不相加（墙钟跨度）。
 // 退出机制: 视图层隐藏（mod 不删不移磁盘文件）——done >48h / 失联(未 done)
 //   >48h 标记、>14 天退出，✕ 手动退出；归档区可召回。最后动静取值链:
@@ -26,7 +27,8 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared, openOverlay } from "herdr";
 
-// active 步骤的 owner idle 超过 20 分钟 → 疑似停滞告警。
+// owner idle 超过 20 分钟视为可疑空闲：步骤行 2 的「空闲 Xm」提示加挂 tooltip
+// 说明；若其子终端正在干活则不提示（子代理在跑，负责人只是没翻账本）。
 const STALE_MS = 20 * 60 * 1000;
 // 退出机制阈值（距"最后动静"）：未 done >48h 失联标记；done >48h 退出；未 done >14 天退出。
 const LOST_MARK_MS = 48 * 3600000;
@@ -248,23 +250,29 @@ function boardMachine(b, known, spaceList) {
   const sp = spaceList.find((x) => x.name === b.space);
   return sp && sp.machine ? sp.machine : null;
 }
-// 任务的主空间归属（仓库维度）：repo 与某空间 folder 同仓 → 该空间名（用户
-// 的主空间）；无匹配空间 → repo 路径末段（仓库名兜底）；无 repo → null。
-// 同仓 = 两个路径相等或一方是另一方的子路径（兼容 / 与 \）。
-function mainSpaceOf(b, spaceList) {
+// 任务的主空间归属（仓库维度）。只信两条证据：status.json 自报的 repo，或
+// 「用户亲手命名（named）、folder 精确等于 repo、且不是任何编排的 worker 派发
+// 空间」的同机空间；任何父子路径包含关系一律不作依据（防父目录空间吞掉子
+// 仓库、agent 空间反向吞主空间）。repo 为空 → null。
+// 返回 { name, verified } | null：verified=true = 命名空间精确匹配（正常 chip）；
+// false = repo 末段兜底（推导值，dim 灰字无底色，与确证值视觉可辨）。
+// 第 3 参 workerByMachine（render 构建传入）：机器 → 同机所有 board 的 b.space
+// 集合——一个空间只要是任何编排的 worker 派发空间，就不是任何编排的主空间。
+function mainSpaceOf(b, spaceList, workerByMachine) {
   const repo = String(b.repo ?? "").trim();
   if (!repo) return null;
-  const norm = (p) => String(p).replace(/[\\/]+$/, "").toLowerCase();
+  // 统一斜杠再比对：手写 status.json 用 "/"、空间 folder 用 "\" 时精确匹配才可靠。
+  const norm = (p) => String(p).replace(/[\\/]+$/, "").replace(/\\/g, "/").toLowerCase();
   const r = norm(repo);
-  const hit = spaceList.find((sp) => {
-    const f = String(sp.folder ?? "").trim();
-    if (!f) return false;
-    const nf = norm(f);
-    return nf === r || r.startsWith(nf + "/") || r.startsWith(nf + "\\") || nf.startsWith(r + "/") || nf.startsWith(r + "\\");
-  });
-  if (hit && hit.name) return hit.name;
+  const known = knownMachines();
+  const m = boardMachine(b, known, spaceList); // 归属必须同机
+  const worker = workerByMachine.get(m ?? "");
+  const hit = spaceList.find((sp) =>
+    sp.named === true && !(worker && worker.has(sp.name)) &&
+    (sp.machine ?? null) === (m ?? null) && norm(sp.folder) === r);
+  if (hit && hit.name) return { name: hit.name, verified: true };
   const base = repo.split(/[\\/]/).filter(Boolean).pop();
-  return base ?? null;
+  return base ? { name: base, verified: false } : null;
 }
 
 export default class OrchBoard extends View {
@@ -294,6 +302,10 @@ export default class OrchBoard extends View {
     // 拼文档路径用）；docListOpen 卡片上展开的「📄 文档」列表（内存态，不持久化）。
     this.machineRoots = new Map();
     this.docListOpen = new Set();
+    // 第 0 步探测（B7 / P1-12，纯观测不改行为，内存态不落盘）：since 数值性、
+    // 渲染恢复（面板隐藏 ≥5 分钟后 render 是否被调用）、隐藏窗口内 timer 触发数。
+    this.probe = { sinceNum: 0, sinceNull: 0, sinceSeen: false, ticks: 0,
+      ticksAtRender: 0, lastRender: 0, gapSeen: false, gapTicks: null };
     // 注册标题栏"看板"面板按钮（tabs-orch 按 workspace.panels 渲染 Files/Changes/看板）。
     try {
       const panels = shared("workspace.panels");
@@ -307,7 +319,11 @@ export default class OrchBoard extends View {
         try { await watchFolder(home() + "/.opencode/orchestration"); } catch { return; }
       }
     });
-    cx.timer.every(15000, (cx) => { this.scan().then(() => cx.notify()).catch(() => {}); });
+    cx.timer.every(15000, (cx) => {
+      this.probe.ticks++; // 探测 ③：timer 回调计数（面板隐藏期间是否仍在触发）
+      this.track(Date.now()); // B7：采样不依赖渲染（与 render 内调用幂等）
+      this.scan().then(() => cx.notify()).catch(() => {});
+    });
   }
 
   safeParse(s) {
@@ -546,12 +562,15 @@ export default class OrchBoard extends View {
   //   "lost"    未 done 且 >48h —— 失联标记（灰化 + chip + 警示行，仍显示在清单）
   //   "exit"    done 且 >48h —— 退出 → 归档区
   //   "exit-lost" 未 done 且 >14 天 —— 退出 → 归档区
+  // waiting-user 豁免 48h 失联标记（用户离开多日、编排者正常等待不是失联）；
+  // 14 天退出线不豁免；wrapping-up 超 48h 仍标失联（收尾不该停这么久）。
   classify(b, now) {
     const last = this.lastActivity(b);
     if (last == null) return null;
     const since = now - last;
     if (b.overall === "done") return since > EXIT_MS ? "exit" : null;
     if (since > LOST_EXIT_MS) return "exit-lost";
+    if (b.overall === "waiting-user") return null;
     if (since > LOST_MARK_MS) return "lost";
     return null;
   }
@@ -565,9 +584,61 @@ export default class OrchBoard extends View {
     }
     if (dirty) { try { localStorage.setItem("orchboard.changed", JSON.stringify(this.changed)); } catch {} }
   }
+
+  // 第 0 步探测（B7 / P1-12，只记录不改变行为；结果经 console 输出，运行期可查）：
+  //   ① agents()[i].since 是否为数值（本机 + 远端，首次观测即记，此后不变）；
+  //   ② 面板隐藏 ≥5 分钟后 render 是否被调用（渲染恢复即 gapSeen）；
+  //   ③ 隐藏窗口内 timer 回调触发次数（期望 ≥15；0 = timer 对隐藏视图暂停）。
+  probeRender(now) {
+    const p = this.probe;
+    try {
+      if (!p.sinceSeen) {
+        const list = agents();
+        if (list.length) {
+          let num = 0, nul = 0;
+          for (const a of list) {
+            const s = /** @type {Record<string, any>} */ (a).since; // 仓库 d.ts 未声明，any 读取
+            if (typeof s === "number" && s > 0) num++; else nul++;
+          }
+          p.sinceNum = num;
+          p.sinceNull = nul;
+          p.sinceSeen = true;
+          console.log("[orch-board 探测①] agents().since 数值 " + num + " 个 / 非数值（含 null/缺失）" + nul + " 个");
+        }
+      }
+      if (p.lastRender > 0 && now - p.lastRender >= 300000 && !p.gapSeen) {
+        p.gapSeen = true;
+        p.gapTicks = p.ticks - p.ticksAtRender;
+        console.log("[orch-board 探测②③] 渲染中断 " + Math.round((now - p.lastRender) / 60000) +
+          " 分钟后恢复（面板曾被隐藏）；中断期间 timer 触发 " + p.gapTicks + " 次（≥15 = 隐藏期间持续采样）");
+      }
+    } catch {}
+    p.lastRender = now;
+    p.ticksAtRender = p.ticks;
+  }
+
   idleFor(addr, now) {
+    // idle 时长优先取核心自报 since（状态最近一次变化的时刻，面板隐藏期间也
+    // 真实流逝；旧核心/远端为 null）→ 回退本地 changed 表（面板可见期间采样）。
+    const a = agents().find((x) => x.address === addr);
+    const since = a ? /** @type {Record<string, any>} */ (a).since : null;
+    if (typeof since === "number" && since > 0 && (a.status === "idle" || a.status === "done"))
+      return Math.max(0, now - since);
     const c = this.changed[addr];
     return c && c.s === "idle" ? now - c.at : 0;
+  }
+
+  // owner 是否有 live 且 working 的子终端（owner 标识符经 ownerCandidates 归一化
+  // 后与终端 parent 比对；本机裸 id、远端带机器名，映射不上就当不匹配——宁漏报
+  // 不误报）：有则 owner 的 idle 是「派发后在等」而非停滞，不提示空闲。
+  childWorking(addr) {
+    const cands = ownerCandidates(addr);
+    for (const x of terminals()) {
+      if (x.state !== "live" || (x.status ?? null) !== "working") continue;
+      const p = String(x.parent ?? "");
+      if (p && cands.includes(p)) return true;
+    }
+    return false;
   }
 
   // 步骤时长：active/blocked 优先用记录的 started_at（必须含时刻）；
@@ -701,18 +772,30 @@ export default class OrchBoard extends View {
     const addr = term ? (term.address ?? s.owner) : s.owner;
     const wm = addressMachine(addr, known) ?? addressMachine(s.owner, known);
     const offline = !!wm && ready && !ready.has(wm);
+    // 主机离线由组头横幅统一警示（N-7 去重），步骤行不再重复「主机 X 离线」。
+    const boardOffline = !!b.machine && ready && !ready.has(b.machine);
 
     // 行2: 负责人 + 实时状态 + 时长 + turn（自然折行）
     const line2 = [];
     if (s.owner) line2.push("负责人: " + s.owner);
     else line2.push("待派发");
-    if (live) line2.push(ownerSt === "working" ? "🔄 working" : ownerSt ?? "unknown");
+    // owner idle 不在此处显示：下方独立灰色「空闲 Xm」元素（waiting-task 的长任务
+    // 在后台跑，owner idle 是预期，不提示；超阈值且子终端在干活也不提示）。
+    const idleMs = live && ownerSt === "idle" && b.overall !== "waiting-task"
+      ? this.idleFor(term.address ?? s.owner, now) : 0;
+    const showIdle = idleMs > 0 && !(idleMs > STALE_MS && this.childWorking(term.address ?? s.owner));
+    if (live && ownerSt !== "idle") line2.push(ownerSt === "working" ? "🔄 working" : ownerSt ?? "unknown");
     if (wm && live && !String(s.owner).startsWith(wm + "/")) line2.push("主机 " + wm);
-    if (!live && s.owner && (active || s.state === "blocked"))
-      line2.push(offline ? "主机 " + wm + " 离线" : "负责人终端未找到");
+    if (!live && s.owner && (active || s.state === "blocked") && !boardOffline)
+      line2.push("负责人终端未找到");
     const line2Parts = [
       div().flex_none().text_size(11).text_color(!s.owner || !term ? t.dim : t.muted).child(line2.join(" · ")),
       ...(elapsed ? [div().flex_none().text_size(11).text_color(active ? t.working : t.muted).child(elapsed)] : []),
+      // 空闲提示（B7）：任何 idle owner 均显示灰色「空闲 Xm」，完整说明挂 tooltip；
+      // 取代原「疑似停滞」告警行（超 20 分钟不再有额外告警）。
+      ...(showIdle ? [div().flex_none().text_size(11).text_color(t.dim)
+        .tooltip("负责人空闲 " + dur(idleMs) + "，步骤仍标 active → 可能已完成待记账")
+        .child("空闲 " + dur(idleMs))] : []),
       ...(term && typeof term.turn === "number" ? [div().flex_none().text_size(11).text_color(t.dim).child("turn " + term.turn)] : []),
       ...(s.contract ? [h_flex().flex_none().items_center().rounded(4).px(4)
         .id("ct-" + b.tag + "-" + s.id)
@@ -795,8 +878,9 @@ export default class OrchBoard extends View {
     if (esc) whenMeta.push("升级时限 " + hm(esc));
     const folded = ro ? false : this.folded.has(b.tag);
     const titleColor = ro ? t.dim : lost ? t.muted : t.foreground;
-    // 主空间归属 chip：任务名之前，清单里一眼看到任务属于哪个仓库/主空间。
-    const mainSpace = mainSpaceOf(b, spaceList);
+    // 主空间归属（B1 三态，render 已算好挂 b.mainSpace）：确证 → 正常 chip；
+    // 推导（repo 末段兜底）→ dim 灰字无底色，与确证视觉可辨；无 → 不显示。
+    const mainSpace = b.mainSpace ?? null;
     // ✕ 手动退出：只在 done / 失联标记横幅上（active 任务绝不显示）。
     const canHide = !ro && (b.overall === "done" || lost);
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
@@ -827,7 +911,8 @@ export default class OrchBoard extends View {
       .rounded(6).px(2).py(1)
       .children([
         this.chip(t, label, c),
-        ...(mainSpace ? [this.chip(t, mainSpace, ro ? t.dim : t.muted)] : []),
+        ...(mainSpace && mainSpace.verified ? [this.chip(t, mainSpace.name, ro ? t.dim : t.muted)] : []),
+        ...(mainSpace && !mainSpace.verified ? [div().flex_none().text_size(11).text_color(t.dim).child(mainSpace.name)] : []),
         div().flex_1().min_w(0).text_size(13).font_bold().text_color(titleColor).truncate().child(b.task),
         ...(lost && !ro ? [this.chip(t, "失联？", t.blocked)] : []),
         ...(total ? [this.chip(t, doneN + "/" + total + " 步", ro || lost ? t.dim : t.muted)] : []),
@@ -848,24 +933,30 @@ export default class OrchBoard extends View {
     ]);
   }
 
+  // 告警行，返回 { level: "red" | "amber", text }[]（B6 结构化）：
+  //   red   = 负责人终端消失 / 已超升级时限（渲染为红色加粗 ⚠）；
+  //   amber = 已超 ETA（渲染为 ansi3 常规字重 •）。
+  // owner idle「疑似停滞」行移出告警区（B7 改为步骤行 2 的「空闲 Xm」提示）。
+  // 主机离线时不再输出「终端消失」行——组头横幅已覆盖同一事实（N-7 去重）。
   warnRows(t, b, byAny, now, ready, known) {
     const rows = [];
+    const boardOffline = !!b.machine && ready && !ready.has(b.machine);
     const activeSteps = b.steps.filter((s) => s.state === "active");
     for (const s of activeSteps) {
       const orchFallback = /^orchestrator$/i.test(s.owner ?? "") && b.orchestrator ? b.orchestrator : null;
       const term = s.owner ? (resolveOwner(s.owner, byAny) ?? (orchFallback ? byAny.get(orchFallback) : null)) : null;
       const wm = addressMachine(s.owner, known);
-      const offline = !!wm && ready && !ready.has(wm);
-      if (s.owner && !term)
-        rows.push("第 " + s.id + " 步「" + s.title + "」负责人 " + s.owner +
-          (offline ? " 所在主机 " + wm + " 离线——终端实况不可用" : " 终端已结束或消失"));
-      else if (s.owner && term && term.state === "live" && (term.status ?? "idle") === "idle" && this.idleFor(term.address ?? s.owner, now) > STALE_MS)
-        rows.push("第 " + s.id + " 步「" + s.title + "」负责人已 idle " + dur(this.idleFor(term.address ?? s.owner, now)) + " 而步骤仍在进行 → 核验产物并考虑 hc send 唤醒");
+      if (s.owner && !term && !boardOffline) {
+        // 负责人自身的机器离线且并非组内主机（罕见跨机派发）才保留离线文案。
+        const wmOffline = !!wm && ready && !ready.has(wm) && wm !== b.machine;
+        rows.push({ level: "red", text: "第 " + s.id + " 步「" + s.title + "」负责人 " + s.owner +
+          (wmOffline ? " 所在主机 " + wm + " 离线——终端实况不可用" : " 终端已结束或消失") });
+      }
       const etaTime = this.etaTime(s);
-      if (etaTime && now > etaTime) rows.push("第 " + s.id + " 步「" + s.title + "」已超 ETA " + dur(now - etaTime) + " → 核验进度或调整计划");
+      if (etaTime && now > etaTime) rows.push({ level: "amber", text: "第 " + s.id + " 步「" + s.title + "」已超 ETA " + dur(now - etaTime) + " → 核验进度或调整计划" });
     }
     const escs = [b.escalate_at].concat(activeSteps.map((s) => s.escalate_at)).map(parseWhen).filter(Boolean).sort((x, y) => y - x);
-    if (b.overall !== "done" && escs.length && now > escs[0]) rows.push("已超升级时限 " + hm(escs[0]) + " → 按契约应升级用户");
+    if (b.overall !== "done" && escs.length && now > escs[0]) rows.push({ level: "red", text: "已超升级时限 " + hm(escs[0]) + " → 按契约应升级用户" });
     return rows;
   }
 
@@ -925,15 +1016,17 @@ export default class OrchBoard extends View {
     const warns = folded ? [] : this.warnRows(t, b, byAny, now, ready, known);
     if (cls === "lost" && !folded) {
       const last = this.lastActivity(b);
-      warns.push("距最后动静已 " + dur(now - last) + "（最后更新 " + (b.updated || "时间未知") + "）且编排未完成 → 编排者可能已失联，请人工核验，或 ✕ 手动退出");
+      warns.push({ level: "red", text: "距最后动静已 " + dur(now - last) + "（最后更新 " + (b.updated || "时间未知") + "）且编排未完成 → 编排者可能已失联，请人工核验，或 ✕ 手动退出" });
     }
+    // 告警区紧贴卡头之下（B6 上移）：red = t.blocked 加粗 ⚠；amber = t.ansi3 常规字重 •。
+    const warnEls = warns.map((w) => w.level === "red"
+      ? div().w_full().pt(2).text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + w.text)
+      : div().w_full().pt(2).text_size(11).text_color(t.ansi3).child("• " + w.text));
     return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
       this.banner(t, b, byAny, spaceList, now, cx, { cls }),
+      ...warnEls,
       ...(!folded && b.docs && b.docs.length ? this.docBlock(t, b) : []),
       ...(folded ? [] : b.steps.map((s) => this.stepRow(t, b, s, byAny, now, ready, known))),
-      ...(warns.map((w) => v_flex().w_full().pt(2).children([
-        div().text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + w),
-      ]))),
     ]);
   }
 
@@ -995,8 +1088,10 @@ export default class OrchBoard extends View {
         .px(4).py(1).rounded(6)
         .children([
           h_flex().gap(6).items_center().w_full().children([
-            div().flex_1().min_w(0).text_size(11).text_color(base).truncate()
-              .child(g.mainSpace ? g.mainSpace + " · " + g.gname : g.gname),
+            // 组级归属（C4 两态）：确证 → muted；推导 → dim；无 → 仅空间名。
+            div().flex_1().min_w(0).text_size(11)
+              .text_color(g.mainSpace ? (g.mainSpace.verified ? t.muted : t.dim) : base).truncate()
+              .child(g.mainSpace ? g.mainSpace.name + " · " + g.gname : g.gname),
             ...(g.machine ? [this.chip(t, g.machine, t.dim)] : []),
           ]),
           h_flex().gap(8).items_center().w_full().children([
@@ -1083,21 +1178,33 @@ export default class OrchBoard extends View {
     const all = terminals();
     const spaceList = spaces();
     this.track(now);
+    this.probeRender(now); // 第 0 步探测（P1-12，只记录不改变行为）
     const byAny = new Map();
     for (const x of all) {
       byAny.set(x.address, x);
       if (x.name) byAny.set(x.name, x);
     }
+    // 机器维度：已知机器名单与 ready 集合渲染时现取，免缓存陈旧。
+    const known = knownMachines();
+    // worker 派发空间排除集（B1 / 评审 R2 N-M1）：同机所有 board 的 b.space
+    // （this.boards 含归档，覆盖面最全）按机器分键——一个空间只要是任何编排的
+    // worker 派发空间，就不是任何编排的主空间，兄弟 agent 空间不再能冒充主空间。
+    const workerByMachine = new Map();
+    for (const x of this.boards) {
+      if (!x.space) continue;
+      const k = boardMachine(x, known, spaceList) ?? "";
+      if (!workerByMachine.has(k)) workerByMachine.set(k, new Set());
+      workerByMachine.get(k).add(x.space);
+    }
     // 退出机制分档：未退出 → 清单与汇总；done>48h / 失联>14 天 / ✕ 手动隐藏 → 归档区。
     const activeBoards = [];
     const archivedBoards = [];
     for (const b of this.boards) {
+      b.mainSpace = mainSpaceOf(b, spaceList, workerByMachine); // 唯一调用点（含归档，与 b.docs 同模式）
       const cls = this.classify(b, now);
       if (this.hidden[b.tag] || cls === "exit" || cls === "exit-lost") archivedBoards.push(b);
       else activeBoards.push(b);
     }
-    // 机器维度：已知机器名单与 ready 集合渲染时现取，免缓存陈旧。
-    const known = knownMachines();
     const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name).filter(Boolean));
     // 按工作空间分组（worker 派发空间 → 回退编排者实况空间 → 未标注），
     // 分组键 = 机器 × 空间（不同机器的同名空间不合并），只由未退出 boards
@@ -1122,9 +1229,13 @@ export default class OrchBoard extends View {
         const ms = this.taskStart(b, now).start.getTime();
         if (anchor === null || ms < anchor) anchor = ms;
       }
-      // 组级主空间归属：组内各编排归属唯一才显示（混合仓库的组不标注，防误导）。
-      const owners = [...new Set(g.boards.map((b) => mainSpaceOf(b, spaceList)).filter(Boolean))];
-      groupList.push({ machine: g.machine, gname: g.gname, mainSpace: owners.length === 1 ? owners[0] : null, boards: g.boards, tier, anchor: anchor ?? 0 });
+      // 组级主空间归属（C3）：任一未归属 → 无前缀；归属名不全同 → 无前缀（混合
+      // 仓库的组不标注，防误导）；全同名 → { name, verified = 全部确证才 true }。
+      const owners = g.boards.map((x) => x.mainSpace);
+      let gMain = null;
+      if (!owners.some((o) => !o) && new Set(owners.map((o) => o.name)).size === 1)
+        gMain = { name: owners[0].name, verified: owners.every((o) => o.verified) };
+      groupList.push({ machine: g.machine, gname: g.gname, mainSpace: gMain, boards: g.boards, tier, anchor: anchor ?? 0 });
     }
     groupList.sort((x, y) => (x.tier - y.tier) || (y.anchor - x.anchor));
     const sections = [];
