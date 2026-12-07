@@ -28,7 +28,7 @@
 //   生命周期内恒定)倒序；组内 boards 顺序维持现状。
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, ScrollHandle } from "gpui-base"; // ScrollHandle 构造器在 gpui-base 模块（d.ts declare module "gpui-base" 内）
 import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared, openOverlay } from "herdr";
 
 // owner idle 超过 20 分钟视为可疑空闲：步骤行 2 的「空闲 Xm」提示加挂 tooltip
@@ -308,6 +308,14 @@ export default class OrchBoard extends View {
     this.docListOpen = new Set();
     // done 步骤折叠展开态（B4）：内存态不持久化，默认全部收起。
     this.doneOpen = new Set();
+    // 汇总行跳转（汇总面板行 → 编排卡）：scrollHandle 挂 board-scroll 容器；
+    // sectionIndex 记录 tag → board-scroll 直接子元素索引（render 每轮重建）；
+    // highlightTag/highlightUntil 跳转高亮窗口（2 秒，内存态）。
+    // ScrollHandle 是宿主包装对象（{ new: () => ScrollHandle }），用 .new() 工厂创建。
+    this.scrollHandle = ScrollHandle.new();
+    this.sectionIndex = new Map();
+    this.highlightTag = null;
+    this.highlightUntil = 0;
     // 第 0 步探测（B7 / P1-12，纯观测不改行为，内存态不落盘）：since 数值性、
     // 渲染恢复（面板隐藏 ≥5 分钟后 render 是否被调用）、隐藏窗口内 timer 触发数。
     this.probe = { sinceNum: 0, sinceNull: 0, sinceSeen: false, ticks: 0,
@@ -1047,13 +1055,17 @@ export default class OrchBoard extends View {
     const doneSteps = folded ? [] : b.steps.filter((s) => s.state === "done");
     const openSteps = folded ? [] : b.steps.filter((s) => s.state !== "done");
     const doneOpen = this.doneOpen.has(b.tag);
+    // 跳转高亮（汇总行点击后 2 秒窗口）：卡片描边提示落点。
+    const hl = this.highlightTag === b.tag && Date.now() < this.highlightUntil;
     const doneFold = (!folded && doneSteps.length) ? [h_flex().gap(6).items_center()
       .id("donefold-" + b.tag)
       .on_click((_e, ccx) => { if (doneOpen) this.doneOpen.delete(b.tag); else this.doneOpen.add(b.tag); ccx.notify(); })
       .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
       .child(div().flex_none().text_size(11).font_semibold().text_color(t.done ?? t.dim)
         .child(doneOpen ? "✓ 已完成 " + doneSteps.length + " 步 ▾" : "✓ 已完成 " + doneSteps.length + " 步 ▸"))] : [];
-    return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
+    return v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover)
+      .when(hl, (el) => el.border(1).border_color(t.ansi3))
+      .children([
       this.banner(t, b, byAny, spaceList, now, cx, { cls, alertCount: redN }),
       ...warnEls,
       // 编排者状态说明（原卡头描述行移入卡体；单行截断不再撑高——V-6）。
@@ -1122,6 +1134,19 @@ export default class OrchBoard extends View {
       return h_flex().gap(6).items_center().w_full()
         .id("sum-" + (g.machine ? g.machine + "/" : "") + g.gname)
         .px(4).py(1).rounded(6)
+        // 汇总行点击 → 滚动定位到该空间第一个编排卡；索引缺失（无编排卡/
+        // fallback 态）不动作（契约：一组多编排跳第一个）。
+        .on_click((_e, ccx) => {
+          const tag = g.boards.length ? g.boards[0].tag : null;
+          const idx = tag != null ? this.sectionIndex.get(tag) : undefined;
+          if (idx == null) return;
+          if (this.folded.has(tag)) this.folded.delete(tag); // 折叠则展开，保证可见反馈
+          this.highlightTag = tag;
+          this.highlightUntil = Date.now() + 2000;
+          this.scrollHandle.scroll_to_item(idx);
+          ccx.notify();
+        })
+        .hover((el) => el.bg(t.hover))
         .children([
           // 归属 · 空间名（C4/B5 两态着色：确证 muted，推导 dim，无 → base）。
           div().flex_1().min_w(0).text_size(11)
@@ -1283,23 +1308,32 @@ export default class OrchBoard extends View {
     }
     groupList.sort((x, y) => (x.tier - y.tier) || (y.anchor - x.anchor));
     const sections = [];
+    const sectionPos = new Map(); // tag → sections 内位置（汇总行跳转用）
     for (const g of groupList) {
       sections.push(this.groupHeader(t, g.gname, g.boards, g.machine));
       if (g.machine && !ready.has(g.machine))
         sections.push(div().w_full().px(2).text_size(11).font_semibold().text_color(t.blocked)
           .child("⚠ 主机 " + g.machine + " 离线——以下为最后已知状态，可能过期"));
-      for (const b of g.boards) sections.push(this.section(t, b, byAny, spaceList, now, cx, ready, known));
+      for (const b of g.boards) {
+        sectionPos.set(b.tag, sections.length); // push 前的 length 即真实位置
+        sections.push(this.section(t, b, byAny, spaceList, now, cx, ready, known));
+      }
     }
     // 汇总面板：scanErr 或无未退出空间（全零行无意义）时整个不渲染。
     const showSummary = !this.scanErr && groupList.length > 0;
     const machineErrRows = [...this.machineErr.entries()].map(([m, e]) =>
       div().w_full().text_size(11).text_color(t.blocked).child("主机 " + m + " 扫描失败: " + (e || "未知错误")));
-    const body = [
-      ...(this.scanErr ? [div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr)] : []),
-      ...machineErrRows,
-      ...(sections.length ? sections : this.fallback(t, now, known)),
-      ...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx),
-    ];
+    const body = [];
+    if (this.scanErr) body.push(div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr));
+    body.push(...machineErrRows);
+    const secOffset = body.length; // sections 在 body 中的起始索引 = 真实前缀长度（错误行/扫描失败行均占位）
+    if (sections.length) body.push(...sections);
+    else body.push(...this.fallback(t, now, known));
+    body.push(...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx));
+    // tag → board-scroll 直接子元素索引（汇总行跳转）：body 每轮重建，索引同步
+    // 每轮重算；scroll_to_item 点击时消费的是最近一轮布局。
+    this.sectionIndex = new Map();
+    for (const [tag, i] of sectionPos) this.sectionIndex.set(tag, secOffset + i);
     return v_flex().w_full().h_full().min_h(0).p(12).gap(10).bg(t.canvas).children([
       h_flex().gap(8).items_center().children([
         div().flex_none().text_size(12).font_bold().text_color(t.foreground).child("编排看板"),
@@ -1307,7 +1341,8 @@ export default class OrchBoard extends View {
           .child("清单: 各机 ~/.opencode/orchestration/*/status.json · 客观: hc 实时 · 点步骤跳负责人终端"),
       ]),
       ...(showSummary ? [this.summaryPanel(t, groupList, now, cx)] : []),
-      v_flex().id("board-scroll").flex_1().min_h(0).overflow_y_scrollbar().gap(10).children(body),
+      v_flex().id("board-scroll").flex_1().min_h(0).overflow_y_scrollbar()
+        .track_scroll(this.scrollHandle).gap(10).children(body),
     ]);
   }
 }
