@@ -751,9 +751,11 @@ export default class OrchBoard extends View {
     // 主机离线由组头横幅统一警示（N-7 去重），步骤行不再重复「主机 X 离线」。
     const boardOffline = !!b.machine && ready && !ready.has(b.machine);
 
-    // owner idle 提示（B7）：waiting-task 的长任务在后台跑，owner idle 是预期，
-    // 不提示；超阈值且子终端在干活也不提示（宁漏报不误报）。
-    const idleMs = live && ownerSt === "idle" && b.overall !== "waiting-task"
+    // owner idle 提示（B7）：仅未完成步骤（复审 L3/R2：done 早已完成不存在
+    // 「待记账」，展开时不得显示「空闲 Xm」；pending/blocked/active 走原逻辑，
+    // blocked 的 owner 空闲恰是需关注信号）；waiting-task 的长任务在后台跑，
+    // owner idle 是预期，不提示；超阈值且子终端在干活也不提示（宁漏报不误报）。
+    const idleMs = live && ownerSt === "idle" && s.state !== "done" && b.overall !== "waiting-task"
       ? this.idleFor(term.address ?? s.owner, now) : 0;
     const showIdle = idleMs > 0 && !(idleMs > STALE_MS && this.childWorking(term.address ?? s.owner));
     // 状态词中文（B9）：working→🔄 工作中 / idle→空闲 Xm / blocked→受阻 /
@@ -916,8 +918,10 @@ export default class OrchBoard extends View {
       ]);
     // 行 2：项目 · 步 N/M · 已进行 · 更新 [受阻 K 红字] [失联 红字]；hover 出
     // 位置全文 tooltip（B3）。归档区只读行同样显示（归属一律 dim——C5）。
+    // flex_wrap 折行保护（复审 M1）：子段全部 flex_none，420px 装不下即折行
+    // 而非溢出画出卡片边界——与步骤行 2 的保护强度对齐。
     const metaColor = ro || lost ? t.dim : t.muted;
-    const metaRow = h_flex().gap(6).items_center().min_w(0)
+    const metaRow = h_flex().gap(6).items_center().min_w(0).flex_wrap()
       .when(whereFull, (el) => el.tooltip(whereFull))
       .children([
         ...(projEl ? [projEl] : []),
@@ -943,6 +947,9 @@ export default class OrchBoard extends View {
       const orchFallback = /^orchestrator$/i.test(s.owner ?? "") && b.orchestrator ? b.orchestrator : null;
       const term = s.owner ? (resolveOwner(s.owner, byAny) ?? (orchFallback ? byAny.get(orchFallback) : null)) : null;
       const wm = addressMachine(s.owner, known);
+      // 取舍（复审 L2，不改行为）：b.machine 离线时「终端消失」行整类抑制——
+      // 跨机派发 owner 所在在线机器上终端真消失的告警也被一并吞掉，属宁缺勿滥：
+      // 组头横幅已覆盖「主机离线」主事实，逐卡逐步重复即 N-7 的 1+2N 噪音。
       if (s.owner && !term && !boardOffline) {
         // 负责人自身的机器离线且并非组内主机（罕见跨机派发）才保留离线文案。
         const wmOffline = !!wm && ready && !ready.has(wm) && wm !== b.machine;
