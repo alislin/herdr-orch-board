@@ -40,7 +40,7 @@ TUI 新会话的模型优先按"目录 + agent 上次选择"的记忆取值，�
 
 | 类别 | 适用角色 | 模型 ID | 选择器过滤键串（`hc keys`） | 切换后页脚必须显示 |
 |------|----------|---------|------------------------------|--------------------|
-| 规划类 | planner、design-reviewer、arch-reviewer | `localrelay/glm-5.4` | `g l m - 5 . 4 space r e l a y` | `glm-5.4 Local Relay` |
+| 规划类 | planner、design-reviewer、arch-reviewer | `localrelay/glm-5.3-flash` | `g l m - 5 . 3 - f l a s h space r e l a y` | `glm-5.3-flash Local Relay` |
 | 执行类 | writer、tester、code-reviewer | `localrelay/glm-5.3-flash` | `g l m - 5 . 3 - f l a s h space r e l a y` | `glm-5.3-flash Local Relay` |
 
 - 新增角色：归入上表某一类别，沿用该类别的模型与键串；角色职责仍由契约文本定义。
