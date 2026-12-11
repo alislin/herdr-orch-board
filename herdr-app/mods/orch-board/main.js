@@ -10,7 +10,9 @@
 //   机器离线清缓存、恢复后重探；远端 board 的 tag 加机器前缀（<机器>/<目录>），
 //   折叠/隐藏/首见等 localStorage 键与修剪随之按机器隔离。离线机器保留最后
 //   已知 boards 并在组顶警示；单机扫描失败显示错误行，不闪空、不拖垮他机；status.json 解析失败
-//   （账本损坏）的编排不再静默隐形——面板顶部报「解析失败」错误行（B13）。
+//   （账本损坏）的编排不再静默隐形——面板顶部报「解析失败」错误行（B13），
+//   行上可一键「📨 请编排者修复」（hc send 跨机投递自修指令）或「📄 查看」
+//   坏文件原文（B14）。
 // 客观层: terminals() 活数据（status / state / turn / labels，含远端终端）。
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
 //   waiting-user / wrapping-up / 失联标记视为暂停——时长冻结到「最后动静」，
@@ -32,7 +34,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base"; // ScrollHandle 构造器在 gpui-base 模块（d.ts declare module "gpui-base" 内）
-import { exec, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared, openOverlay } from "herdr";
+import { exec, hc, home, readTextFile, watchFolder, props, terminals, agents, spaces, machines, theme, run, shared, setShared, openOverlay } from "herdr";
 
 // owner idle 超过 20 分钟视为可疑空闲：步骤行 2 的「空闲 Xm」提示加挂 tooltip
 // 说明；若其子终端正在干活则不提示（子代理在跑，负责人只是没翻账本）。
@@ -309,6 +311,13 @@ export default class OrchBoard extends View {
     // 语义对齐 remoteBoards：来源本轮成功扫描才覆盖（成功且无坏文件则删键），
     // 扫描失败/离线保留旧值；机器从连接消失时连键清除（scanRemote）。
     this.parseErrs = new Map();
+    // 坏账本「📨 请编排者修复」（B14）：fixAsk 确认框开（tag 集）、fixSent
+    // tag → 送达时刻（HH:MM）、fixErr tag → 最近一次投递失败原因、fixBusy
+    // 发送中防连点——全部内存态，不持久化。
+    this.fixAsk = new Set();
+    this.fixSent = new Map();
+    this.fixErr = new Map();
+    this.fixBusy = new Set();
     // 文档弹窗辅助：machineRoots 机器 → 远端编排根绝对路径（扫描带回，弹窗
     // 拼文档路径用）；docListOpen 卡片上展开的「📄 文档」列表（内存态，不持久化）。
     this.machineRoots = new Map();
@@ -453,15 +462,24 @@ export default class OrchBoard extends View {
     } catch { rows = []; }
     const hasJson = rows.some((x) => x && x.json);
     const tag = (d) => (machine ? machine + "/" + d : String(d));
-    // badDirs（B13）：status.json 存在但 safeParse/normalize 失败的目录（JSON
-    // 语法断裂 / 不是对象）。此前静默丢弃 → 编排整卡隐形，用户无从知晓；现
-    // 收集起来由 render 报错误行。坏目录仍在 dirNames 名单里——修剪守卫以
-    // 扫描枚举为准，其 localStorage 键照常存活。
+    // badDirs（B13/B14）：status.json 存在但 safeParse/normalize 失败的目录
+    // （JSON 语法断裂 / 不是对象）。此前静默丢弃 → 编排整卡隐形；现收集
+    // {dir, orch, task}——orch/task 用宽松正则从坏文本里抠（断点通常在 steps
+    // 深处，头部字段完好），供错误行「📨 请编排者修复」定位投递目标。坏目录
+    // 仍在 dirNames 名单里——修剪守卫以扫描枚举为准，localStorage 键照常存活。
     const badDirs = [];
+    const pick = (raw, key) => {
+      const m = new RegExp('"' + key + '"\\s*:\\s*"([^"]*)"').exec(raw);
+      return m ? m[1].trim() : null;
+    };
     const boards = rows.filter((x) => x && x.json)
       .map((x) => {
-        const b = this.normalize(this.safeParse(b64json ? b64Utf8(x.json) : x.json), tag(x.dir), x.mtime, machine ?? null);
-        if (!b) { badDirs.push(String(x.dir)); return null; }
+        const raw = b64json ? b64Utf8(x.json) : String(x.json ?? "");
+        const b = this.normalize(this.safeParse(raw), tag(x.dir), x.mtime, machine ?? null);
+        if (!b) {
+          badDirs.push({ dir: String(x.dir), orch: pick(raw, "orchestrator"), task: pick(raw, "task") });
+          return null;
+        }
         b.docs = Array.isArray(x.docs) ? x.docs : [];
         return b;
       })
@@ -1273,6 +1291,120 @@ export default class OrchBoard extends View {
     return [head, ...rows];
   }
 
+  // 坏账本可操作行（B13/B14）：status.json 解析失败的编排不再静默隐形。
+  // 每行 = 错误文案 · 任务名 · [📨 请编排者修复] · [📄 查看坏文件] · 送达回执。
+  // 投递用 hc(["send", orch, 消息])——hc send 原生支持 machine/t 跨机地址与
+  // 名称，本机核直投，无需 exec 到远端。编排者抠不出或终端不在实况 → 只提示
+  // 手工修复。fixAsk（行内确认）/ fixSent（送达时刻）/ fixErr（失败原因）/
+  // fixBusy（发送中）全内存态。
+  badLedgerRows(t, byAny) {
+    const rows = [];
+    for (const [src, dirs] of [...this.parseErrs.entries()]) {
+      for (const bad of (dirs ?? [])) {
+        const tag = (src === "local" ? "" : src + "/") + bad.dir;
+        const machine = src === "local" ? null : src;
+        const orch = bad.orch ? String(bad.orch) : null;
+        const term = orch ? (byAny.get(orch) ?? null) : null;
+        const live = !!(term && term.state === "live");
+        const canSend = !!orch && live;
+        const sent = this.fixSent.get(tag);
+        const busy = this.fixBusy.has(tag);
+        const ask = this.fixAsk.has(tag);
+        const err = this.fixErr.get(tag);
+        const msg = "「看板」你的编排账本 ~/.opencode/orchestration/" + bad.dir +
+          "/status.json 解析失败（JSON 损坏），看板无法显示该编排。请立即用 write 工具按账本原意整文件重写为合法 JSON" +
+          "（修复断裂语法；steps[].state 仅 pending/active/done/blocked；updated 实取时刻；overall 按实际，若已完成写 done），写完自查可解析。";
+        const head = h_flex().gap(8).items_center().flex_wrap().w_full().children([
+          div().flex_none().text_size(11).text_color(t.blocked)
+            .child("⚠ status.json 解析失败: " + tag + " —— 账本损坏无法显示该编排"),
+          ...(bad.task ? [div().flex_none().max_w(200).truncate().text_size(11).text_color(t.muted).child(bad.task)] : []),
+          ...(canSend ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+            .text_color(busy ? t.dim : t.muted).flex().items_center()
+            .hover((el) => el.bg(t.hover)).child(busy ? "发送中…" : "📨 请编排者修复")
+            .id("fix-" + tag)
+            .on_click((_e, icx) => {
+              icx.stop_propagation();
+              if (this.fixBusy.has(tag)) return;
+              if (this.fixAsk.has(tag)) this.fixAsk.delete(tag); else this.fixAsk.add(tag);
+              icx.notify();
+            })] : []),
+          ...(orch && !live ? [div().flex_none().text_size(11).text_color(t.dim)
+            .child("编排者 " + orch + " 未在运行——无法自动通知，请手工修复")] : []),
+          ...(!orch ? [div().flex_none().text_size(11).text_color(t.dim)
+            .child("账本未写编排者——请手工修复")] : []),
+          div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.muted).flex().items_center()
+            .hover((el) => el.bg(t.hover)).child("📄 查看")
+            .id("fix-view-" + tag)
+            .on_click((_e, icx) => { icx.stop_propagation(); this.openBroken(src, bad.dir); }),
+          ...(sent ? [div().flex_none().text_size(11).text_color(t.done ?? t.muted).child("✓ 已通知 " + sent + "（未修复可再发）")] : []),
+        ]);
+        const askRow = ask ? [v_flex().w_full().gap(3).px(6).py(2).rounded(6).bg(t.chrome)
+          .id("fix-ask-" + tag)
+          .on_mouse_down("left", (e, icx) => icx.stop_propagation())
+          .children([
+            div().w_full().text_size(11).text_color(t.muted).child("投递到 " + orch + "（hc send，粘贴并回车）· 消息："),
+            div().w_full().text_size(11).text_color(t.dim).child(msg),
+            h_flex().gap(8).items_center().children([
+              div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+                .text_color(t.blocked).flex().items_center()
+                .hover((el) => el.bg(t.hover)).child(busy ? "发送中…" : "发送")
+                .id("fix-send-" + tag)
+                .on_click((_e, icx) => { icx.stop_propagation(); this.sendFix(tag, orch, msg, icx); }),
+              div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.dim).flex().items_center()
+                .hover((el) => el.bg(t.hover)).child("取消")
+                .id("fix-cancel-" + tag)
+                .on_click((_e, icx) => { icx.stop_propagation(); this.fixAsk.delete(tag); icx.notify(); }),
+              ...(err ? [div().flex_none().text_size(11).text_color(t.blocked).child("投递失败: " + err)] : []),
+            ]),
+          ])] : [];
+        rows.push(v_flex().w_full().gap(2).children([head, ...askRow]));
+      }
+    }
+    return rows;
+  }
+
+  // 坏账本查看（B14）：doc-view 弹窗读 status.json 原文——readTextFile 不做
+  // JSON 解析，损坏文件照常显示；远端经机器通道读（on: machine）。
+  openBroken(src, dir) {
+    const machine = src === "local" ? null : src;
+    let path = null;
+    if (machine) {
+      const root = this.machineRoots.get(machine);
+      if (!root) return;
+      path = root.replace(/[\\/]+$/, "") + "/" + dir + "/status.json";
+    } else {
+      path = home().replace(/[\\/]+$/, "") + "/.opencode/orchestration/" + dir + "/status.json";
+    }
+    openOverlay({ mod: "doc-view", kind: "window", width: 780, height: 0.9,
+      key: "doc-broken-" + (machine ? machine + "/" : "") + dir + "/status.json",
+      props: { path, on: machine, title: dir + "/status.json", machine } });
+  }
+
+  // 请编排者修复（B14）：hc send 粘贴消息进编排者 TUI 并回车；投递目标可以是
+  // machine/t 跨机地址或名称。成功记 fixSent（HH:MM）并收起确认框，失败记
+  // fixErr 供行内重试；修复成功后下一轮扫描错误行与回执一并消失。
+  sendFix(tag, orch, msg, cx) {
+    if (this.fixBusy.has(tag)) return;
+    if (!orch) return;
+    this.fixBusy.add(tag);
+    this.fixErr.delete(tag);
+    cx.notify();
+    cx.spawn(async (ccx) => {
+      let err = null;
+      try {
+        const r = await hc(["send", orch, msg]);
+        if (r.code !== 0) err = String(r.stderr || r.stdout || "exit " + r.code).trim();
+      } catch (e) { err = String((e && e.message) || e); }
+      this.fixBusy.delete(tag);
+      if (err) this.fixErr.set(tag, err);
+      else {
+        this.fixSent.set(tag, hm(new Date()));
+        this.fixAsk.delete(tag);
+      }
+      ccx.notify();
+    });
+  }
+
   fallback(t, now, known) {
     const list = terminals().filter((x) => x.state === "live" && (x.status || x.agent));
     const rows = list.length ? list.map((x) => this.objectiveRow(t, x, now, known)) :
@@ -1419,16 +1551,10 @@ export default class OrchBoard extends View {
     const showSummary = !this.scanErr && groupList.length > 0;
     const machineErrRows = [...this.machineErr.entries()].map(([m, e]) =>
       div().w_full().text_size(11).text_color(t.blocked).child("主机 " + m + " 扫描失败: " + (e || "未知错误")));
-    // 坏账本错误行（B13）：status.json 解析失败的编排不再静默隐形——本地报
-    // 目录名，远端带机器前缀（与 board tag 同形态）。
-    const parseErrRows = [...this.parseErrs.entries()].flatMap(([src, dirs]) =>
-      (dirs ?? []).map((d) => div().w_full().text_size(11).text_color(t.blocked)
-        .child("⚠ status.json 解析失败: " + (src === "local" ? d : src + "/" + d) +
-          " —— 账本损坏无法显示该编排，请修复该文件")));
     const body = [];
     if (this.scanErr) body.push(div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr));
     body.push(...machineErrRows);
-    body.push(...parseErrRows);
+    body.push(...this.badLedgerRows(t, byAny));
     const secOffset = body.length; // sections 在 body 中的起始索引 = 真实前缀长度（错误行/扫描失败行均占位）
     if (sections.length) body.push(...sections);
     else body.push(...this.fallback(t, now, known));
