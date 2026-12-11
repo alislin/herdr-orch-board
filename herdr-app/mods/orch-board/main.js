@@ -9,7 +9,8 @@
 //   sh → powershell → pwsh → cmd 调 powershell(-EncodedCommand)，按机器缓存，
 //   机器离线清缓存、恢复后重探；远端 board 的 tag 加机器前缀（<机器>/<目录>），
 //   折叠/隐藏/首见等 localStorage 键与修剪随之按机器隔离。离线机器保留最后
-//   已知 boards 并在组顶警示；单机扫描失败显示错误行，不闪空、不拖垮他机。
+//   已知 boards 并在组顶警示；单机扫描失败显示错误行，不闪空、不拖垮他机；status.json 解析失败
+//   （账本损坏）的编排不再静默隐形——面板顶部报「解析失败」错误行（B13）。
 // 客观层: terminals() 活数据（status / state / turn / labels，含远端终端）。
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
 //   waiting-user / wrapping-up / 失联标记视为暂停——时长冻结到「最后动静」，
@@ -22,7 +23,8 @@
 // 汇总面板: 顶部固定可折叠，只统计未退出 boards；头行告警计数优先
 //   （⚠ 需关注 / 进行中 / 等用户），每空间 1 行（归属 · 空间名 主机 bar D/T ⚠N）。
 // 退出机制: 视图层隐藏（mod 不删不移磁盘文件）——done >48h / 失联(未 done)
-//   >48h 标记、>14 天退出，✕ 手动退出；归档区可召回。最后动静取值链:
+//   >48h 标记、>14 天退出，✕ 手动退出（done / 失联 / waiting-user 卡有 ✕，
+//   waiting-user 豁免失联标记但可手动了结）；归档区可召回。最后动静取值链:
 //   updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
 // 空间排序: 含未 done 任务的空间恒在最前，档内按加入锚点(taskStart 三级降级，
 //   生命周期内恒定)倒序；组内 boards 顺序维持现状。
@@ -302,6 +304,10 @@ export default class OrchBoard extends View {
     this.remoteBoards = new Map();
     this.machineShell = new Map();
     this.machineErr = new Map();
+    // status.json 解析失败目录（B13）：键 "local" | 机器名 → 目录名数组。
+    // 语义对齐 remoteBoards：来源本轮成功扫描才覆盖（成功且无坏文件则删键），
+    // 扫描失败/离线保留旧值；机器从连接消失时连键清除（scanRemote）。
+    this.parseErrs = new Map();
     // 文档弹窗辅助：machineRoots 机器 → 远端编排根绝对路径（扫描带回，弹窗
     // 拼文档路径用）；docListOpen 卡片上展开的「📄 文档」列表（内存态，不持久化）。
     this.machineRoots = new Map();
@@ -412,6 +418,8 @@ export default class OrchBoard extends View {
         // （枚举自相矛盾 = 瞬时失败，如 dirs=[null]）跳过。真空根（全删）正常清。
         if (parsed.dirNames !== null && !(parsed.dirNames.length === 0 && parsed.hasJson))
           liveBySource.set("local", new Set(parsed.dirNames));
+        if (parsed.badDirs.length) this.parseErrs.set("local", parsed.badDirs);
+        else this.parseErrs.delete("local");
       }
       // 远端机器并行扫描（单机失败记 machineErr，不影响本地与他机）。
       await this.scanRemote(liveBySource);
@@ -444,14 +452,20 @@ export default class OrchBoard extends View {
     } catch { rows = []; }
     const hasJson = rows.some((x) => x && x.json);
     const tag = (d) => (machine ? machine + "/" + d : String(d));
+    // badDirs（B13）：status.json 存在但 safeParse/normalize 失败的目录（JSON
+    // 语法断裂 / 不是对象）。此前静默丢弃 → 编排整卡隐形，用户无从知晓；现
+    // 收集起来由 render 报错误行。坏目录仍在 dirNames 名单里——修剪守卫以
+    // 扫描枚举为准，其 localStorage 键照常存活。
+    const badDirs = [];
     const boards = rows.filter((x) => x && x.json)
       .map((x) => {
         const b = this.normalize(this.safeParse(b64json ? b64Utf8(x.json) : x.json), tag(x.dir), x.mtime, machine ?? null);
-        if (b) b.docs = Array.isArray(x.docs) ? x.docs : [];
+        if (!b) { badDirs.push(String(x.dir)); return null; }
+        b.docs = Array.isArray(x.docs) ? x.docs : [];
         return b;
       })
       .filter(Boolean);
-    return { boards, dirNames, hasJson, root: v && typeof v.root === "string" ? v.root : null };
+    return { boards, dirNames, hasJson, badDirs, root: v && typeof v.root === "string" ? v.root : null };
   }
 
   // 远端扫描调度：machines() 枚举，仅 layout:"ready" 纳入；离线/加载中的机器
@@ -462,6 +476,7 @@ export default class OrchBoard extends View {
     const listed = new Set(ms.map((m) => m.name).filter(Boolean));
     for (const k of [...this.remoteBoards.keys()]) if (!listed.has(k)) this.remoteBoards.delete(k);
     for (const k of [...this.machineErr.keys()]) if (!listed.has(k)) this.machineErr.delete(k);
+    for (const k of [...this.parseErrs.keys()]) if (k !== "local" && !listed.has(k)) this.parseErrs.delete(k);
     const jobs = [];
     for (const m of ms) {
       if (!m.name) continue;
@@ -494,6 +509,8 @@ export default class OrchBoard extends View {
         liveBySource.set(name, new Set(parsed.dirNames.map((d) => name + "/" + d)));
       if (parsed.root) this.machineRoots.set(name, parsed.root); // 弹窗读远端文档用
       this.remoteBoards.set(name, parsed.boards);
+      if (parsed.badDirs.length) this.parseErrs.set(name, parsed.badDirs);
+      else this.parseErrs.delete(name);
       this.machineErr.delete(name);
     } catch (e) {
       this.machineErr.set(name, String((e && e.message) || e));
@@ -583,6 +600,8 @@ export default class OrchBoard extends View {
   //   "exit-lost" 未 done 且 >14 天 —— 退出 → 归档区
   // waiting-user 豁免 48h 失联标记（用户离开多日、编排者正常等待不是失联）；
   // 14 天退出线不豁免；wrapping-up 超 48h 仍标失联（收尾不该停这么久）。
+  // 豁免失联标记 ≠ 不能关：waiting-user 卡的 ✕ 手动退出由 banner 的 canHide
+  // 放开（B12）——用户拍「了结」即隐藏进归档区，↩ 可召回。
   classify(b, now) {
     const last = this.lastActivity(b);
     if (last == null) return null;
@@ -891,11 +910,16 @@ export default class OrchBoard extends View {
     const projEl = mainSpace && mainSpace.verified ? this.chip(t, mainSpace.name, ro ? t.dim : t.muted)
       : mainSpace ? div().flex_none().text_size(11).text_color(t.dim).child(mainSpace.name)
       : (!ro && !b.repo ? div().flex_none().text_size(11).text_color(t.dim).child("未标注") : null);
-    // ✕ 手动退出：只在 done / 失联标记横幅上（active 任务绝不显示）。
-    const canHide = !ro && (b.overall === "done" || lost);
+    // ✕ 手动退出：done / 失联标记 / waiting-user 横幅上。waiting-user 豁免
+    // 失联标记（classify）后原本永远拿不到 ✕，只能干等 14 天自动退出——但
+    // 「等用户决定」的语义就是等用户拍板，用户可拍「了结」（B12）；
+    // waiting-worker / waiting-task 等真在干活的 active 任务仍绝不显示。
+    // ✕ 是视图层隐藏（orchboard.hidden），不动 status.json，归档区可 ↩ 召回。
+    const canHide = !ro && (b.overall === "done" || lost || b.overall === "waiting-user");
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
       .text_color(t.dim).flex().items_center()
       .hover((el) => el.bg(t.hover)).child("✕")
+      .tooltip("手动退出：移入归档区，归档区可 ↩ 召回")
       .id("hide-" + b.tag)
       .on_click((_e, icx) => {
         icx.stop_propagation();
@@ -1392,9 +1416,16 @@ export default class OrchBoard extends View {
     const showSummary = !this.scanErr && groupList.length > 0;
     const machineErrRows = [...this.machineErr.entries()].map(([m, e]) =>
       div().w_full().text_size(11).text_color(t.blocked).child("主机 " + m + " 扫描失败: " + (e || "未知错误")));
+    // 坏账本错误行（B13）：status.json 解析失败的编排不再静默隐形——本地报
+    // 目录名，远端带机器前缀（与 board tag 同形态）。
+    const parseErrRows = [...this.parseErrs.entries()].flatMap(([src, dirs]) =>
+      (dirs ?? []).map((d) => div().w_full().text_size(11).text_color(t.blocked)
+        .child("⚠ status.json 解析失败: " + (src === "local" ? d : src + "/" + d) +
+          " —— 账本损坏无法显示该编排，请修复该文件")));
     const body = [];
     if (this.scanErr) body.push(div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr));
     body.push(...machineErrRows);
+    body.push(...parseErrRows);
     const secOffset = body.length; // sections 在 body 中的起始索引 = 真实前缀长度（错误行/扫描失败行均占位）
     if (sections.length) body.push(...sections);
     else body.push(...this.fallback(t, now, known));
