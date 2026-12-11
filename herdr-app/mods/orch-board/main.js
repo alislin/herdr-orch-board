@@ -306,6 +306,11 @@ export default class OrchBoard extends View {
     // 拼文档路径用）；docListOpen 卡片上展开的「📄 文档」列表（内存态，不持久化）。
     this.machineRoots = new Map();
     this.docListOpen = new Set();
+    // 空间清理确认态（方案 D）：tag 集，内存态——归档卡点「🧹 清理空间」后
+    // 卡内出确认行，确认才 space.close。
+    this.cleanAsk = new Set();
+    // workerByMachine 的发布缓存（spaces-orch 消费）：JSON 串不变不重写 shared。
+    this.workerPublished = null;
     // done 步骤折叠展开态（B4）：内存态不持久化，默认全部收起。
     this.doneOpen = new Set();
     // 汇总行跳转（汇总面板行 → 编排卡）：scrollHandle 挂 board-scroll 容器；
@@ -909,6 +914,55 @@ export default class OrchBoard extends View {
         try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
         icx.notify();
       })] : [];
+    // 🧹 清理空间（方案 D）：归档卡一键关闭该编排的 worker 派发空间（b.space）。
+    // 只动派发空间，编排者所在空间绝不碰；确认行先出在卡内（cleanAsk 内存态），
+    // 确认才 space.close。主机离线时按钮不画（space.close 对不可达机器必败）；
+    // 空间正在显示 / 有代理工作中 → 确认行红字提醒，仍允许用户自行决断。
+    const cleanM = ro ? (boardMachine(b, knownMachines(), spaceList) ?? null) : null;
+    const cleanSpace = ro && b.space
+      ? spaceList.find((sp) => (sp.machine ?? null) === (cleanM ?? null) && sp.name === b.space)
+      : null;
+    const cleanOff = !!cleanM && opts.ready instanceof Set && !opts.ready.has(cleanM);
+    const cleanWarn = cleanSpace
+      ? [cleanSpace.active ? "该空间正在显示" : null,
+         cleanSpace.status === "working" ? "空间内有代理正在工作" : null].filter(Boolean).join("，")
+      : null;
+    const cleanBtn = ro && cleanSpace && !cleanOff ? [div().flex_none().px(6).h(18).rounded(5).text_size(11)
+      .text_color(t.muted).flex().items_center()
+      .hover((el) => el.bg(t.hover)).child("🧹 清理空间")
+      .id("clean-" + b.tag)
+      .on_click((_e, icx) => {
+        icx.stop_propagation();
+        this.cleanAsk.add(b.tag);
+        icx.notify();
+      })] : [];
+    const cleanRow = ro && cleanSpace && this.cleanAsk.has(b.tag) ? [h_flex().gap(8).items_center().flex_wrap()
+      .px(6).py(2).rounded(6).bg(t.chrome)
+      .id("clean-ask-" + b.tag)
+      .on_mouse_down("left", (e, icx) => icx.stop_propagation())
+      .children([
+        div().flex_none().text_size(11).text_color(cleanWarn ? t.blocked : t.muted)
+          .child("关闭空间 " + b.space + (cleanM ? "（主机 " + cleanM + "）" : "") +
+            " · " + (cleanSpace.tabs?.length ?? 0) + " 个标签" + (cleanWarn ? " ⚠ " + cleanWarn : "")),
+        div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+          .text_color(t.blocked).flex().items_center()
+          .hover((el) => el.bg(t.hover)).child("关闭")
+          .id("clean-yes-" + b.tag)
+          .on_click((_e, icx) => {
+            icx.stop_propagation();
+            this.cleanAsk.delete(b.tag);
+            run("space.close", { id: cleanSpace.id });
+            icx.notify();
+          }),
+        div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.dim).flex().items_center()
+          .hover((el) => el.bg(t.hover)).child("取消")
+          .id("clean-no-" + b.tag)
+          .on_click((_e, icx) => {
+            icx.stop_propagation();
+            this.cleanAsk.delete(b.tag);
+            icx.notify();
+          }),
+      ])] : [];
     // 行 1：[状态 chip] 任务名(flex_1) [⚠ N] [✕/↩] [▾]。折叠态只显示本行，
     // ⚠ N（red 告警条数，0 不显示）仍可见（N-5：折叠不丢告警）。
     const headRow = h_flex().gap(8).items_center()
@@ -936,10 +990,11 @@ export default class OrchBoard extends View {
         ...(total ? [div().flex_none().text_size(11).text_color(metaColor).child(doneN + "/" + total + " 步")] : []),
         div().flex_none().text_size(11).text_color(metaColor).child(taskDur),
         ...(b.updated ? [div().flex_none().text_size(11).text_color(metaColor).child("更新 " + whenShort(b.updated))] : []),
+        ...cleanBtn,
         ...(blockedN && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("受阻 " + blockedN)] : []),
         ...(lost && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("失联")] : []),
       ]);
-    return v_flex().w_full().gap(2).children([headRow, metaRow]);
+    return v_flex().w_full().gap(2).children([headRow, metaRow, ...cleanRow]);
   }
 
   // 告警行，返回 { level: "red" | "amber", text }[]（B6 结构化）：
@@ -1167,7 +1222,9 @@ export default class OrchBoard extends View {
   // 归档区（B）：固定在所有组之后，不参与排序。开关 localStorage
   // orchboard.showarchived 默认关；开启后展示灰化只读横幅（只 banner 不渲染
   // 步骤与警示）；被 ✕ 手动隐藏的行额外带 ↩ 召回（banner 内实现）。
-  archivedBlock(t, archived, byAny, spaceList, now, cx) {
+  // ready（机器 → layout ready 集合）透传给 banner：主机离线的归档卡不画
+  // 「🧹 清理空间」（space.close 对不可达机器必败）。
+  archivedBlock(t, archived, byAny, spaceList, now, cx, ready) {
     if (!archived.length) return [];
     const head = h_flex().w_full().gap(6).items_center().pt(4)
       .id("arch-toggle")
@@ -1184,7 +1241,7 @@ export default class OrchBoard extends View {
       ]);
     const rows = this.showArchived
       ? archived.map((b) => v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover)
-          .children([this.banner(t, b, byAny, spaceList, now, cx, { readonly: true })]))
+          .children([this.banner(t, b, byAny, spaceList, now, cx, { readonly: true, ready })]))
       : [];
     return [head, ...rows];
   }
@@ -1252,6 +1309,18 @@ export default class OrchBoard extends View {
       if (!workerByMachine.has(k)) workerByMachine.set(k, new Set());
       workerByMachine.get(k).add(x.space);
     }
+    // 发布权威派发空间集（方案 A / spaces-orch 消费）：机器 → b.space 名单进
+    // shared（持久化，spaces-orch 用它 + 命名约定并集做侧栏「代理空间」分区）。
+    // 内容不变不写，避免每轮渲染触碰磁盘。键与集合语义见 spaces-orch/main.js。
+    try {
+      const pub = {};
+      for (const [k, v] of workerByMachine) pub[k] = [...v];
+      const s = JSON.stringify(pub);
+      if (s !== this.workerPublished) {
+        this.workerPublished = s;
+        setShared("orchboard.workerSpaces", pub);
+      }
+    } catch {}
     // 退出机制分档：未退出 → 清单与汇总；done>48h / 失联>14 天 / ✕ 手动隐藏 → 归档区。
     const activeBoards = [];
     const archivedBoards = [];
@@ -1329,7 +1398,7 @@ export default class OrchBoard extends View {
     const secOffset = body.length; // sections 在 body 中的起始索引 = 真实前缀长度（错误行/扫描失败行均占位）
     if (sections.length) body.push(...sections);
     else body.push(...this.fallback(t, now, known));
-    body.push(...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx));
+    body.push(...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx, ready));
     // tag → board-scroll 直接子元素索引（汇总行跳转）：body 每轮重建，索引同步
     // 每轮重算；scroll_to_item 点击时消费的是最近一轮布局。
     this.sectionIndex = new Map();

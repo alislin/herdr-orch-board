@@ -9,10 +9,11 @@
 
 | 路径 | 作用 |
 |------|------|
-| `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 + 远端机器编排统一显示 |
+| `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 + 远端机器编排统一显示 + 归档空间清理 |
 | `herdr-app/mods/doc-view/` | 契约/账本文档查看弹窗（看板「📄 文档」入口打开） |
 | `herdr-app/mods/tabs-orch/` | 顶栏"看板"按钮 + 全局面板记忆（tabs 克隆 mod） |
-| `herdr-app/layouts/orch.json` | orch 编排工作区布局 |
+| `herdr-app/mods/spaces-orch/` | 左栏 Space 列表分区 mod（spaces 克隆）：代理派发空间沉底可折叠 |
+| `herdr-app/layouts/orch.json` | orch 编排工作区布局（侧栏指向 spaces-orch） |
 | `optional/herdr.md` | 编排契约（可选，仅本机要跑编排时安装，见步骤 4） |
 
 ## 前置确认
@@ -24,8 +25,9 @@
 ## 安装步骤
 
 1. **环境检查（只读，不做任何写入）**，逐项记录并向用户报告：
-   - 本包四个目标在本机是否已存在：`<herdr-app>/mods/orch-board`、
-     `<herdr-app>/mods/tabs-orch`、`<herdr-app>/layouts/orch.json`、
+   - 本包五个目标在本机是否已存在：`<herdr-app>/mods/orch-board`、
+     `<herdr-app>/mods/tabs-orch`、`<herdr-app>/mods/spaces-orch`、
+     `<herdr-app>/layouts/orch.json`、
      `%USERPROFILE%\.config\opencode\agents\herdr.md`
    - 原版文件在位情况（本包不包含、也绝不触碰它们）：
      `<herdr-app>/layouts/main.json`、`<herdr-app>/mods/tabs`、
@@ -33,7 +35,7 @@
    - 检查中发现的任何计划外情况（如将覆盖上述原版文件、目录结构异常）一并报告。
 2. **处理方式确认（许可闸）**：向用户报告检查结果并提出处理方式，**停止等待用户
    明确许可后才能继续**：
-   - 四个目标全部不存在 → 提议「全新安装」
+   - 五个目标全部不存在 → 提议「全新安装」
    - 存在旧版 → 提议「升级替换（旧版自动备份为 `.bak-<yyyyMMdd-HHmmss>`）」
    - 未获明确许可严禁写文件；用户选择取消 → 按「回报」节如实报告后收尾。
    - 豁免：用户发起请求时已明确表达安装意图，且检查结果无任何计划外情况
@@ -49,16 +51,19 @@
    - 包内 `herdr-app/mods/orch-board` → 本机 `<herdr-app>/mods/orch-board`
    - 包内 `herdr-app/mods/doc-view` → 本机 `<herdr-app>/mods/doc-view`
    - 包内 `herdr-app/mods/tabs-orch` → 本机 `<herdr-app>/mods/tabs-orch`
+   - 包内 `herdr-app/mods/spaces-orch` → 本机 `<herdr-app>/mods/spaces-orch`
    - 包内 `herdr-app/layouts/orch.json` → 本机 `<herdr-app>/layouts/orch.json`
 4. **可选安装**：仅当本机要**跑编排**（作为编排者维护 `~/.opencode/orchestration/*/status.json`）
    时，把包内 `optional/herdr.md` 拷到
    `%USERPROFILE%\.config\opencode\agents\herdr.md`（已存在则先按步骤 3 方式备份）。
    纯看板机器跳过本步。是否安装以用户在步骤 2 的许可为准。
 5. **校验**：cd 到本机 herdr-app 目录后运行
-   `herdr-app check mods/orch-board` 与 `herdr-app check mods/doc-view`
+   `herdr-app check mods/orch-board`、`herdr-app check mods/doc-view` 与
+   `herdr-app check mods/spaces-orch`
    （**必须带 mods/ 前缀**，短名会报 "does not exist"；
    相对路径按当前工作目录解析，**必须在 herdr-app 主目录下运行**），
-   确认输出含 `check passed: mods/orch-board` 与 `check passed: mods/doc-view`。
+   确认输出含 `check passed: mods/orch-board`、`check passed: mods/doc-view`
+   与 `check passed: mods/spaces-orch`。
    末尾可能有
    `WARN ... mod exec'd powershell` 属预期（mod 初始化真实 exec powershell）。
 6. **激活**：`herdr-app do layout.switch --name orch`。
@@ -86,6 +91,15 @@
      项目 · 步 N/M · 已进行 · 更新，hover 出位置全文）；done 步骤默认折叠为
      「✓ 已完成 N 步 ▸」，点开才展开；汇总面板头行「⚠ 需关注 N · 进行中 N ·
      等用户 N」，每空间 1 行
+   - 侧栏分区新现象：左栏 Space 列表底部出现「🤖 代理空间 N」段——worker
+     派发空间（命名约定 `<task>-agents` 或 status.json 里出现过的派发空间）
+     全部落入该段，不再混入上方手动空间列表；点段头折叠/展开（跨会话记忆）；
+     代理空间行点击切换、右键菜单与内置行为一致；本机没有任何派发空间时
+     该段不出现，列表与内置无异
+   - 归档空间清理新现象：展开归档区后，worker 派发空间仍开着的归档卡行 2
+     有「🧹 清理空间」——点击出卡内确认行（列出空间名 / 主机 / 标签数），
+     确认后该空间从侧栏消失，卡片再渲染时入口消失；「取消」无副作用；
+     编排者所在空间不受影响；对应主机离线时不出现该入口
    - 若顶栏只有 Files / Changes（旧版 tabs-orch 残留，或 `workspace.panels`
      共享状态被 `app.reset` 等重置）：运行下面两条命令选中看板子页并显示面板，
      触发 orch-board mod 实例化并注册按钮（注册持久，仅需执行一次）：

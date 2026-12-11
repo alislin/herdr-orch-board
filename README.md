@@ -16,6 +16,13 @@ Herdr 窗口「编排看板」部署包。把本仓库地址交给目标机器�
   active 步骤负责人空闲显示灰色「空闲 Xm」
 - **汇总告警优先**：头行「⚠ 需关注 N · 进行中 N · 等用户 N」，展开后每空间
   1 行：归属 · 空间名 · 主机 · 进度条 · D/T · ⚠N
+- **侧栏分区（spaces-orch）**：左栏 Space 列表分「手动空间 / 代理空间」两段——
+  worker 派发空间（orch-board 发布的权威名单 ∪ `<task>-agents` 命名约定）
+  沉底独立可折叠段（🤖 代理空间 N），不再与手动空间混排；点击 / 右键菜单 /
+  拖拽 / worktree 归树等行为与内置列表一致
+- **归档空间清理**：归档卡「🧹 清理空间」一键关闭该编排的 worker 派发空间
+  （卡内确认行二次确认；主机离线不显示入口；空间正在显示 / 有代理工作中
+  红字提醒；编排者所在空间绝不受影响）
 - **远端机器编排统一显示**：远端编排者、远端 worker 的编排与本机编排同板显示，
   组头带「主机 &lt;机器&gt;」标注，机器离线时组顶警示而非误报终端消失
 - **契约文档弹窗**：每个编排卡片「📄 文档」列出契约与账本（status.md），
@@ -26,9 +33,10 @@ Herdr 窗口「编排看板」部署包。把本仓库地址交给目标机器�
 
 | 路径 | 作用 |
 |------|------|
-| `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 + 远端机器编排统一显示 |
+| `herdr-app/mods/orch-board/` | 看板 mod：任务清单 + 客观代理状态 + 汇总面板 + 退出机制 + 远端机器编排统一显示 + 归档空间清理 |
 | `herdr-app/mods/doc-view/` | 契约/账本文档查看弹窗（看板「📄 文档」入口打开，远端编排文档同样可看） |
 | `herdr-app/mods/tabs-orch/` | 顶栏「看板」按钮 + 全局面板记忆（tabs 克隆 mod） |
+| `herdr-app/mods/spaces-orch/` | 左栏 Space 列表分区 mod（spaces 克隆）：代理派发空间沉底可折叠，识别依据 = status.json 权威集 ∪ 命名约定 |
 | `herdr-app/layouts/orch.json` | orch 编排工作区布局 |
 | `optional/herdr.md` | 编排契约（可选，仅本机要跑编排时安装，见 INSTALL.md 步骤 4） |
 | `INSTALL.md` | **代理执行说明**（自包含：环境检查 → 许可确认 → 拷贝 → 校验 → 激活 → 验收 → 清理 → 回报） |
@@ -67,7 +75,9 @@ Herdr 窗口「编排看板」部署包。把本仓库地址交给目标机器�
 
 - **回退**：`herdr-app do layout.switch --name main`（原版布局完好保留）
 - **更新**：重跑 INSTALL.md 即覆盖安装，旧版自动备份为 `.bak-&lt;yyyyMMdd-HHmmss&gt;`
-- **卸载**：切回 main 布局；删除 `mods/orch-board`、`mods/tabs-orch`、`layouts/orch.json`；
+- **卸载**：切回 main 布局；删除 `mods/orch-board`、`mods/tabs-orch`、
+  `mods/spaces-orch`、`layouts/orch.json`（卸载 spaces-orch 后若想临时回到
+  内置列表，可把 orch.json 侧栏的 `"mod": "spaces-orch"` 改回 `"mod": "spaces"`）；
   需恢复旧版时将对应 `.bak-&lt;时间戳&gt;` 备份改名还原
 
 ## 适用范围
