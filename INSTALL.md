@@ -94,9 +94,9 @@
      项目 · 步 N/M · 已进行 · 更新，hover 出位置全文）；done 步骤默认折叠为
      「✓ 已完成 N 步 ▸」，点开才展开；汇总面板头行「⚠ 需关注 N · 进行中 N ·
      等用户 N」，每空间 1 行
-   - B12 新现象：waiting-user（⏸ 等用户决定）卡行 1 出现 ✕（tooltip
-     「手动退出：移入归档区，归档区可 ↩ 召回」）——点击即进归档区，
-     归档区 ↩ 可召回；waiting-worker / waiting-task 卡确认仍无 ✕
+   - B12 新现象：waiting-user（⏸ 等用户决定）与 wrapping-up（收尾中）卡行 1
+     出现 ✕（tooltip「手动退出：移入归档区，归档区可 ↩ 召回」）——点击即
+     进归档区，归档区 ↩ 可召回；waiting-worker / waiting-task 卡确认仍无 ✕
    - 侧栏分区新现象：左栏 Space 列表底部出现「🤖 代理空间 N」段——worker
      派发空间（命名约定 `<task>-agents` 或 status.json 里出现过的派发空间）
      全部落入该段，不再混入上方手动空间列表；点段头折叠/展开（跨会话记忆）；

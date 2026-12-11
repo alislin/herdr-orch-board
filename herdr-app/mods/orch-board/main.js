@@ -23,8 +23,9 @@
 // 汇总面板: 顶部固定可折叠，只统计未退出 boards；头行告警计数优先
 //   （⚠ 需关注 / 进行中 / 等用户），每空间 1 行（归属 · 空间名 主机 bar D/T ⚠N）。
 // 退出机制: 视图层隐藏（mod 不删不移磁盘文件）——done >48h / 失联(未 done)
-//   >48h 标记、>14 天退出，✕ 手动退出（done / 失联 / waiting-user 卡有 ✕，
-//   waiting-user 豁免失联标记但可手动了结）；归档区可召回。最后动静取值链:
+//   >48h 标记、>14 天退出，✕ 手动退出（done / 失联 / waiting-user / wrapping-up 卡有 ✕，
+//   waiting-user 豁免失联标记、wrapping-up 不等 48h 线，均可手动了结）；
+//   归档区可召回。最后动静取值链:
 //   updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
 // 空间排序: 含未 done 任务的空间恒在最前，档内按加入锚点(taskStart 三级降级，
 //   生命周期内恒定)倒序；组内 boards 顺序维持现状。
@@ -600,8 +601,9 @@ export default class OrchBoard extends View {
   //   "exit-lost" 未 done 且 >14 天 —— 退出 → 归档区
   // waiting-user 豁免 48h 失联标记（用户离开多日、编排者正常等待不是失联）；
   // 14 天退出线不豁免；wrapping-up 超 48h 仍标失联（收尾不该停这么久）。
-  // 豁免失联标记 ≠ 不能关：waiting-user 卡的 ✕ 手动退出由 banner 的 canHide
-  // 放开（B12）——用户拍「了结」即隐藏进归档区，↩ 可召回。
+  // 豁免失联标记 ≠ 不能关：waiting-user / wrapping-up 卡的 ✕ 手动退出由
+  // banner 的 canHide 放开（B12，wrapping-up 不等 48h 失联线）——用户拍
+  // 「了结」即隐藏进归档区，↩ 可召回。
   classify(b, now) {
     const last = this.lastActivity(b);
     if (last == null) return null;
@@ -910,12 +912,13 @@ export default class OrchBoard extends View {
     const projEl = mainSpace && mainSpace.verified ? this.chip(t, mainSpace.name, ro ? t.dim : t.muted)
       : mainSpace ? div().flex_none().text_size(11).text_color(t.dim).child(mainSpace.name)
       : (!ro && !b.repo ? div().flex_none().text_size(11).text_color(t.dim).child("未标注") : null);
-    // ✕ 手动退出：done / 失联标记 / waiting-user 横幅上。waiting-user 豁免
-    // 失联标记（classify）后原本永远拿不到 ✕，只能干等 14 天自动退出——但
-    // 「等用户决定」的语义就是等用户拍板，用户可拍「了结」（B12）；
+    // ✕ 手动退出：done / 失联标记 / waiting-user 横幅上。
+    // waiting-user 豁免失联标记（classify）后原本永远拿不到 ✕，只能干等 14 天
+    // 自动退出——但「等用户决定」的语义就是等用户拍板，用户可拍「了结」（B12）；
+    // wrapping-up（收尾中）同理：实际已结束的概率高，不等 48h 失联线（B12）；
     // waiting-worker / waiting-task 等真在干活的 active 任务仍绝不显示。
     // ✕ 是视图层隐藏（orchboard.hidden），不动 status.json，归档区可 ↩ 召回。
-    const canHide = !ro && (b.overall === "done" || lost || b.overall === "waiting-user");
+    const canHide = !ro && (b.overall === "done" || lost || b.overall === "waiting-user" || b.overall === "wrapping-up");
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
       .text_color(t.dim).flex().items_center()
       .hover((el) => el.bg(t.hover)).child("✕")
