@@ -14,6 +14,9 @@
 //   行上可一键「📨 请编排者修复」（hc send 跨机投递自修指令）或「📄 查看」
 //   坏文件原文（B14）。
 // 客观层: terminals() 活数据（status / state / turn / labels，含远端终端）。
+//   空状态（无活动编排）只显示一行「暂无编排任务」；编排相关代理（worker 派发
+//   空间：shared 权威集 ∪ -agents 命名约定，与 spaces-orch 同口径）默认折叠为
+//   「另有 N 个编排相关代理在跑」计数行，普通会话不进看板。
 // 时长口径: 每个编排显示"从该任务开始的墙钟时长"（并行步骤不相加）；
 //   waiting-user / wrapping-up / 失联标记视为暂停——时长冻结到「最后动静」，
 //   不再随墙钟跳动；分组按工作空间（worker 派发空间），组头不跨编排求和。
@@ -236,6 +239,45 @@ function spaceNameOf(term, spaceList) {
   return s ? (s.name || null) : null;
 }
 
+// ---- 空状态「编排相关代理」判定（与 spaces-orch 的代理空间识别同口径）----
+// mods 之间不能 import：spaces-orch/main.js 有一份同构的 workerSets/isAgentSpace，
+// 两边判据（AGENT_NAME 正则、named 语义）必须保持一致，改一处务必同步另一处。
+// 契约命名：<task>-agents，重名换名 <task>-agents-2（optional/herdr.md）。
+const AGENT_NAME = /-(agents)(-\d+)?$/;
+// shared("orchboard.workerSpaces")（本 mod render 内发布，this.boards 含归档，已
+// 全部归档的编排的 agent 空间仍在集内）→ Map(机器名或 null → Set<空间名>)。键是
+// machine ?? ""（空串 = 本机），这里还原成 null 与 SpaceInfo.machine 形态对齐；
+// 键不存在（从未发布，如全新机器）→ 空 Map，仅靠命名约定兜底。
+function sharedWorkerSets() {
+  const raw = shared("orchboard.workerSpaces");
+  const out = new Map();
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw)) {
+      if (!Array.isArray(v) || !v.length) continue;
+      out.set(k === "" ? null : k, new Set(v.map(String)));
+    }
+  }
+  return out;
+}
+// 终端 → 所属空间对象（复用 spaceNameOf 的双形态 id 容错，但返回 SpaceInfo 而
+// 非名字）→ 代理空间判定：权威集命中（任何命名状态）∨ 命名约定命中（须 sp.named
+// ——未命名空间的名字随首终端漂移，恰好在名为 xxx-agents 的仓库里的普通空间不该
+// 被卷走）。非编排相关返回 null。
+function agentSpaceOf(term, spaceList, workers) {
+  const sid = term?.labels?.["herdr.space"];
+  if (!sid || !Array.isArray(spaceList)) return null;
+  const hit = (id) => spaceList.find((sp) => sp.id === id);
+  let sp = hit(sid);
+  if (!sp) {
+    const addr = String(term?.address ?? "");
+    const i = addr.indexOf("/");
+    if (i > 0) sp = hit(addr.slice(0, i + 1) + sid);
+  }
+  if (!sp) return null;
+  const inWorkers = workers.get(sp.machine ?? null)?.has(sp.name) ?? false;
+  return (inWorkers || (sp.named === true && AGENT_NAME.test(sp.name))) ? sp : null;
+}
+
 // machines() 已知机器名单（渲染/推导时现取，免缓存陈旧）。
 function knownMachines() {
   return new Set(machines().map((m) => m.name).filter(Boolean));
@@ -329,6 +371,8 @@ export default class OrchBoard extends View {
     this.workerPublished = null;
     // done 步骤折叠展开态（B4）：内存态不持久化，默认全部收起。
     this.doneOpen = new Set();
+    // 空状态「编排相关代理」折叠态：内存态不持久化，默认收起（与 doneOpen 同模式）。
+    this.fallbackAgentsOpen = false;
     // 汇总行跳转（汇总面板行 → 编排卡）：scrollHandle 挂 board-scroll 容器；
     // sectionIndex 记录 tag → board-scroll 直接子元素索引（render 每轮重建）；
     // highlightTag/highlightUntil 跳转高亮窗口（2 秒，内存态）。
@@ -1405,15 +1449,34 @@ export default class OrchBoard extends View {
     });
   }
 
-  fallback(t, now, known) {
-    const list = terminals().filter((x) => x.state === "live" && (x.status || x.agent));
-    const rows = list.length ? list.map((x) => this.objectiveRow(t, x, now, known)) :
-      [div().w_full().text_size(12).text_color(t.muted)
-        .child("编排根下还没有 status.json —— 编排代理按 herdr.md「编排账本与状态视图」条款维护任务清单后，这里显示语义看板")];
-    return [v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children([
-      div().w_full().text_size(12).text_color(t.muted).child("暂无语义状态 · 以下为全部 live 代理（仅客观状态）"),
-      ...rows,
-    ])];
+  // 空状态（无活动编排时渲染）：恒显一行「暂无编排任务」；仅「编排相关代理」
+  // （worker 派发空间里的 live 代理，判定见 agentSpaceOf）追加默认折叠的计数行
+  // ——普通会话不再罗列进看板（原实现列全部 live 代理，行样式与任务步骤同形，
+  // 被读成一排「未知任务」）。展开区明确标注「代理实况 · 非任务」，与任务清单
+  // 划清界限。折叠态内存态不持久化（fallbackAgentsOpen，面板重开回到默认收起）。
+  fallback(t, spaceList, now, known) {
+    const workers = sharedWorkerSets();
+    const orch = terminals().filter((x) =>
+      x.state === "live" && (x.status || x.agent) && agentSpaceOf(x, spaceList, workers));
+    const rows = [div().w_full().text_size(12).text_color(t.muted)
+      .child("暂无编排任务 —— 编排代理按 herdr.md「编排账本与状态视图」条款维护 status.json 后，这里显示任务清单")];
+    if (orch.length) {
+      const open = this.fallbackAgentsOpen;
+      rows.push(h_flex().gap(6).items_center()
+        .id("fallback-agents")
+        .on_click((_e, ccx) => { this.fallbackAgentsOpen = !open; ccx.notify(); })
+        .hover((el) => el.bg(t.hover)).rounded(6).px(2).py(1)
+        .children([
+          div().flex_none().text_size(11).font_semibold().text_color(t.muted)
+            .child("另有 " + orch.length + " 个编排相关代理在跑"),
+          div().flex_none().text_size(11).text_color(t.dim).child(open ? "收起 ▾" : "展开 ▸"),
+        ]));
+      if (open) {
+        rows.push(div().w_full().text_size(11).text_color(t.dim).child("代理实况 · 非任务"));
+        for (const x of orch) rows.push(this.objectiveRow(t, x, now, known));
+      }
+    }
+    return [v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover).children(rows)];
   }
 
   objectiveRow(t, x, now, known) {
@@ -1557,7 +1620,7 @@ export default class OrchBoard extends View {
     body.push(...this.badLedgerRows(t, byAny));
     const secOffset = body.length; // sections 在 body 中的起始索引 = 真实前缀长度（错误行/扫描失败行均占位）
     if (sections.length) body.push(...sections);
-    else body.push(...this.fallback(t, now, known));
+    else body.push(...this.fallback(t, spaceList, now, known));
     body.push(...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx, ready));
     // tag → board-scroll 直接子元素索引（汇总行跳转）：body 每轮重建，索引同步
     // 每轮重算；scroll_to_item 点击时消费的是最近一轮布局。
