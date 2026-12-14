@@ -32,6 +32,12 @@
 //   waiting-user 豁免失联标记、wrapping-up 不等 48h 线，均可手动了结）；
 //   归档区可召回。最后动静取值链:
 //   updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
+// 跨主机家族: 同一编排跨机分布（交叉管理 / 跨机派发）按「编排目录名 ∪ worker
+//   派发空间名」关联成族（relatedBoards）——✕/↩ 整族隐藏召回；归档卡
+//   「🧹 清理空间」一次关闭族内 b.space 在全部机器上的派发空间（含
+//   <space>-N 换名变体；离线主机跳过并回执，恢复后可再清）；「📨 请编排者
+//   收尾」经 hc send（跨机地址原生支持）请编排者自行关空间并把账本移入
+//   archive/ 归档（mod 不删不移磁盘文件）。
 // 空间排序: 含未 done 任务的空间恒在最前，档内按加入锚点(taskStart 三级降级，
 //   生命周期内恒定)倒序；组内 boards 顺序维持现状。
 
@@ -301,6 +307,21 @@ function boardMachine(b, known, spaceList) {
   const sp = spaceList.find((x) => x.name === b.space);
   return sp && sp.machine ? sp.machine : null;
 }
+// tag 的编排目录名：本地 tag = 目录名，远端 = 机器 + "/" + 目录。目录名不含
+// "/"（Windows/POSIX 均然），首个 "/" 必是机器分隔——与 pruneStorage 的
+// 来源判定同一约定。
+function dirOf(tag) {
+  const s = String(tag);
+  const i = s.indexOf("/");
+  return i >= 0 ? s.slice(i + 1) : s;
+}
+// 空间名匹配：精确名 ∪ 契约换名变体（重名换 <space>-2/-3…，optional/herdr.md
+// 「worker 派发空间」条款）——跨机清理时他机因重名换名的派发空间不漏关。
+function spaceNameMatches(name, space) {
+  if (!name || !space) return false;
+  if (name === space) return true;
+  return name.startsWith(space) && /^-\d+$/.test(name.slice(space.length));
+}
 // 任务的主空间归属（仓库维度）。只信两条证据：status.json 自报的 repo，或
 // 「用户亲手命名（named）、folder 精确等于 repo、且不是任何编排的 worker 派发
 // 空间」的同机空间；任何父子路径包含关系一律不作依据（防父目录空间吞掉子
@@ -367,6 +388,16 @@ export default class OrchBoard extends View {
     // 空间清理确认态（方案 D）：tag 集，内存态——归档卡点「🧹 清理空间」后
     // 卡内出确认行，确认才 space.close。
     this.cleanAsk = new Set();
+    // 跨主机清理回执：tag → 回执文案（已请求数 + 离线跳过主机），内存态——
+    // 执行 space.close 后显示，目标空间清空（spaces() 刷新）即撤下。
+    this.cleanResult = new Map();
+    // 「📨 请编排者收尾」：wrapAsk 确认框开（tag 集）、wrapSent tag → 送达时刻
+    // （HH:MM）、wrapErr tag → 最近一次投递失败原因、wrapBusy 发送中防连点
+    // ——与 B14 fix* 同模式的内存态，不持久化。
+    this.wrapAsk = new Set();
+    this.wrapSent = new Map();
+    this.wrapErr = new Map();
+    this.wrapBusy = new Set();
     // workerByMachine 的发布缓存（spaces-orch 消费）：JSON 串不变不重写 shared。
     this.workerPublished = null;
     // done 步骤折叠展开态（B4）：内存态不持久化，默认全部收起。
@@ -639,6 +670,15 @@ export default class OrchBoard extends View {
     if (s) { this.stepSeen = s; try { localStorage.setItem("orchboard.stepseen", JSON.stringify(s)); } catch {} }
     if (b) { this.boardSeen = b; try { localStorage.setItem("orchboard.boardseen", JSON.stringify(b)); } catch {} }
     if (h) { this.hidden = h; try { localStorage.setItem("orchboard.hidden", JSON.stringify(h)); } catch {} }
+  }
+
+  // 同编排跨机家族（含归档）：编排目录名一致 ∪ worker 派发空间名一致。契约
+  // 规定编排根为 <仓库>-<任务>、派发空间为 <task>-agents，同一编排跨机同名；
+  // 交叉管理下同编排的账本 / 派发空间分布在多台机器，关闭与清理须整族生效。
+  relatedBoards(b) {
+    const dir = dirOf(b.tag);
+    return this.boards.filter((x) =>
+      dirOf(x.tag) === dir || (!!b.space && !!x.space && x.space === b.space));
   }
 
   // "最后动静"取值链：updated → 组内最晚 finished_at → 文件 mtime → boardSeen 首见。
@@ -984,11 +1024,13 @@ export default class OrchBoard extends View {
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
       .text_color(t.dim).flex().items_center()
       .hover((el) => el.bg(t.hover)).child("✕")
-      .tooltip("手动退出：移入归档区，归档区可 ↩ 召回")
+      .tooltip("手动退出：同编排各主机的板一并移入归档，归档区可 ↩ 召回")
       .id("hide-" + b.tag)
       .on_click((_e, icx) => {
         icx.stop_propagation();
-        this.hidden[b.tag] = 1;
+        // 家族化：同编排跨机的板一并隐藏（交叉管理下他机的账本不再留在
+        // 活动清单）；纯本地视图状态，↩ 整族召回。
+        for (const x of this.relatedBoards(b)) this.hidden[x.tag] = 1;
         try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
         icx.notify();
       })] : [];
@@ -999,24 +1041,46 @@ export default class OrchBoard extends View {
       .id("unhide-" + b.tag)
       .on_click((_e, icx) => {
         icx.stop_propagation();
-        delete this.hidden[b.tag];
+        for (const x of this.relatedBoards(b)) delete this.hidden[x.tag];
         try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
         icx.notify();
       })] : [];
-    // 🧹 清理空间（方案 D）：归档卡一键关闭该编排的 worker 派发空间（b.space）。
-    // 只动派发空间，编排者所在空间绝不碰；确认行先出在卡内（cleanAsk 内存态），
-    // 确认才 space.close。主机离线时按钮不画（space.close 对不可达机器必败）；
-    // 空间正在显示 / 有代理工作中 → 确认行红字提醒，仍允许用户自行决断。
-    const cleanM = ro ? (boardMachine(b, knownMachines(), spaceList) ?? null) : null;
-    const cleanSpace = ro && b.space
-      ? spaceList.find((sp) => (sp.machine ?? null) === (cleanM ?? null) && sp.name === b.space)
-      : null;
-    const cleanOff = !!cleanM && opts.ready instanceof Set && !opts.ready.has(cleanM);
-    const cleanWarn = cleanSpace
-      ? [cleanSpace.active ? "该空间正在显示" : null,
-         cleanSpace.status === "working" ? "空间内有代理正在工作" : null].filter(Boolean).join("，")
-      : null;
-    const cleanBtn = ro && cleanSpace && !cleanOff ? [div().flex_none().px(6).h(18).rounded(5).text_size(11)
+    // 🧹 清理空间（方案 D / 跨主机化）：归档卡一键关闭该编排的 worker 派发空间。
+    // 目标 = 家族各族板的 b.space 在全部机器 spaces() 中的命中（精确名 ∪ 契约
+    // 换名变体 <space>-N）——跨机派发建在其它主机的派发空间一并关闭；只动
+    // 派发空间，编排者所在空间绝不碰。确认行先出在卡内（cleanAsk 内存态），
+    // 逐主机列出目标（标签数 / 显示中 / 代理工作中红字 / 离线跳过），确认才对
+    // ready 机器逐个 space.close；全部目标机离线时按钮不画（对不可达机器必败）。
+    const readySet = opts.ready instanceof Set ? opts.ready : null;
+    const family = ro ? this.relatedBoards(b) : [];
+    const cleanSpaces = ro && b.space
+      ? spaceList.filter((sp) => family.some((x) => spaceNameMatches(sp.name, x.space)))
+      : [];
+    if (ro && !cleanSpaces.length) this.cleanResult.delete(b.tag); // 目标已关完 → 回执撤下
+    const cleanByM = new Map(); // machine ?? null → SpaceInfo[]（每机同名至多一个）
+    for (const sp of cleanSpaces) {
+      const k = sp.machine ?? null;
+      if (!cleanByM.has(k)) cleanByM.set(k, []);
+      cleanByM.get(k).push(sp);
+    }
+    const cleanAnyOn = [...cleanByM.keys()].some((m) => !m || !readySet || readySet.has(m));
+    const cleanLines = [];
+    for (const [m, sps] of cleanByM) {
+      const off = !!m && readySet && !readySet.has(m);
+      for (const sp of sps) {
+        const warn = [sp.active ? "正在显示" : null,
+          sp.status === "working" ? "有代理正在工作" : null].filter(Boolean).join("，");
+        cleanLines.push({
+          text: "· " + sp.name + "（" + (m ? "主机 " + m : "本机") + "）· " + (sp.tabs?.length ?? 0) + " 个标签" +
+            (off ? " · 离线，跳过" : "") + (warn ? " ⚠ " + warn : ""),
+          color: warn ? t.blocked : off ? t.dim : t.muted,
+        });
+      }
+    }
+    const cleanN = [...cleanByM.entries()]
+      .filter(([m]) => !m || !readySet || readySet.has(m))
+      .reduce((n, [, sps]) => n + sps.length, 0);
+    const cleanBtn = ro && cleanSpaces.length && cleanAnyOn ? [div().flex_none().px(6).h(18).rounded(5).text_size(11)
       .text_color(t.muted).flex().items_center()
       .hover((el) => el.bg(t.hover)).child("🧹 清理空间")
       .id("clean-" + b.tag)
@@ -1025,33 +1089,79 @@ export default class OrchBoard extends View {
         this.cleanAsk.add(b.tag);
         icx.notify();
       })] : [];
-    const cleanRow = ro && cleanSpace && this.cleanAsk.has(b.tag) ? [h_flex().gap(8).items_center().flex_wrap()
-      .px(6).py(2).rounded(6).bg(t.chrome)
+    const cleanRow = ro && cleanSpaces.length && this.cleanAsk.has(b.tag) ? [v_flex().w_full().gap(3).px(6).py(2).rounded(6).bg(t.chrome)
       .id("clean-ask-" + b.tag)
       .on_mouse_down("left", (e, icx) => icx.stop_propagation())
       .children([
-        div().flex_none().text_size(11).text_color(cleanWarn ? t.blocked : t.muted)
-          .child("关闭空间 " + b.space + (cleanM ? "（主机 " + cleanM + "）" : "") +
-            " · " + (cleanSpace.tabs?.length ?? 0) + " 个标签" + (cleanWarn ? " ⚠ " + cleanWarn : "")),
-        div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
-          .text_color(t.blocked).flex().items_center()
-          .hover((el) => el.bg(t.hover)).child("关闭")
-          .id("clean-yes-" + b.tag)
-          .on_click((_e, icx) => {
-            icx.stop_propagation();
-            this.cleanAsk.delete(b.tag);
-            run("space.close", { id: cleanSpace.id });
-            icx.notify();
-          }),
-        div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.dim).flex().items_center()
-          .hover((el) => el.bg(t.hover)).child("取消")
-          .id("clean-no-" + b.tag)
-          .on_click((_e, icx) => {
-            icx.stop_propagation();
-            this.cleanAsk.delete(b.tag);
-            icx.notify();
-          }),
+        ...cleanLines.map((line) => div().w_full().text_size(11).text_color(line.color).child(line.text)),
+        h_flex().gap(8).items_center().children([
+          div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+            .text_color(t.blocked).flex().items_center()
+            .hover((el) => el.bg(t.hover)).child("关闭" + (cleanN > 1 ? " " + cleanN : ""))
+            .id("clean-yes-" + b.tag)
+            .on_click((_e, icx) => {
+              icx.stop_propagation();
+              this.cleanAsk.delete(b.tag);
+              this.doClean(b, cleanByM, readySet, icx);
+            }),
+          div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.dim).flex().items_center()
+            .hover((el) => el.bg(t.hover)).child("取消")
+            .id("clean-no-" + b.tag)
+            .on_click((_e, icx) => {
+              icx.stop_propagation();
+              this.cleanAsk.delete(b.tag);
+              icx.notify();
+            }),
+        ]),
       ])] : [];
+    const cleanResultRow = ro && this.cleanResult.has(b.tag)
+      ? [div().w_full().px(6).text_size(11).text_color(t.done ?? t.muted).child(this.cleanResult.get(b.tag))]
+      : [];
+    // 📨 请编排者收尾：归档卡经 hc send（跨机地址原生支持）请编排者自行收尾
+    // ——关全部 worker 派发空间 + 账本移入 archive/ 归档（mod 不删不移磁盘
+    // 文件，账本收尾是编排者的职权）。仅编排者终端 live 时画（不 live 无法
+    // 送达）；交互与 B14 请编排者修复同模式（wrap* 内存态）。
+    const wrapLive = !!(orch && orch.state === "live");
+    const wrapDir = dirOf(b.tag);
+    const wrapMsg = "「看板」请收尾编排 " + wrapDir + "：1) 确认 status.json 的 overall=done、updated 实取当前时刻；" +
+      "2) 关闭该编排派发的全部 worker 空间（herdr-app do space.close，含各远端主机上的派发空间，编排者所在空间不动）；" +
+      "3) 将编排目录 ~/.opencode/orchestration/" + wrapDir + " 移入编排根下 archive/ 子目录归档" +
+      "（~/.opencode/orchestration/archive/" + wrapDir + "）。";
+    const wrapBtn = ro && b.orchestrator && wrapLive ? [div().flex_none().px(6).h(18).rounded(5).text_size(11)
+      .text_color(t.muted).flex().items_center()
+      .hover((el) => el.bg(t.hover))
+      .child(this.wrapBusy.has(b.tag) ? "发送中…" : "📨 请编排者收尾")
+      .id("wrap-" + b.tag)
+      .on_click((_e, icx) => {
+        icx.stop_propagation();
+        if (this.wrapBusy.has(b.tag)) return;
+        if (this.wrapAsk.has(b.tag)) this.wrapAsk.delete(b.tag); else this.wrapAsk.add(b.tag);
+        icx.notify();
+      })] : [];
+    const wrapRow = ro && this.wrapAsk.has(b.tag) ? [v_flex().w_full().gap(3).px(6).py(2).rounded(6).bg(t.chrome)
+      .id("wrap-ask-" + b.tag)
+      .on_mouse_down("left", (e, icx) => icx.stop_propagation())
+      .children([
+        div().w_full().text_size(11).text_color(t.muted).child("投递到 " + b.orchestrator + "（hc send，粘贴并回车）· 消息："),
+        div().w_full().text_size(11).text_color(t.dim).child(wrapMsg),
+        h_flex().gap(8).items_center().children([
+          div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+            .text_color(t.blocked).flex().items_center()
+            .hover((el) => el.bg(t.hover)).child(this.wrapBusy.has(b.tag) ? "发送中…" : "发送")
+            .id("wrap-send-" + b.tag)
+            .on_click((_e, icx) => { icx.stop_propagation(); this.sendWrap(b.tag, b.orchestrator, wrapMsg, icx); }),
+          div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.dim).flex().items_center()
+            .hover((el) => el.bg(t.hover)).child("取消")
+            .id("wrap-cancel-" + b.tag)
+            .on_click((_e, icx) => { icx.stop_propagation(); this.wrapAsk.delete(b.tag); icx.notify(); }),
+          ...(this.wrapErr.has(b.tag) ? [div().flex_none().text_size(11).text_color(t.blocked)
+            .child("投递失败: " + this.wrapErr.get(b.tag))] : []),
+        ]),
+      ])] : [];
+    const wrapReceipt = ro && this.wrapSent.has(b.tag)
+      ? [div().w_full().px(6).text_size(11).text_color(t.done ?? t.muted)
+          .child("✓ 已通知编排者 " + this.wrapSent.get(b.tag) + "（未收尾可再发）")]
+      : [];
     // 行 1：[状态 chip] 任务名(flex_1) [⚠ N] [✕/↩] [▾]。折叠态只显示本行，
     // ⚠ N（red 告警条数，0 不显示）仍可见（N-5：折叠不丢告警）。
     const headRow = h_flex().gap(8).items_center()
@@ -1080,10 +1190,11 @@ export default class OrchBoard extends View {
         div().flex_none().text_size(11).text_color(metaColor).child(taskDur),
         ...(b.updated ? [div().flex_none().text_size(11).text_color(metaColor).child("更新 " + whenShort(b.updated))] : []),
         ...cleanBtn,
+        ...wrapBtn,
         ...(blockedN && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("受阻 " + blockedN)] : []),
         ...(lost && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("失联")] : []),
       ]);
-    return v_flex().w_full().gap(2).children([headRow, metaRow, ...cleanRow]);
+    return v_flex().w_full().gap(2).children([headRow, metaRow, ...cleanRow, ...wrapRow, ...cleanResultRow, ...wrapReceipt]);
   }
 
   // 告警行，返回 { level: "red" | "amber", text }[]（B6 结构化）：
@@ -1444,6 +1555,49 @@ export default class OrchBoard extends View {
       else {
         this.fixSent.set(tag, hm(new Date()));
         this.fixAsk.delete(tag);
+      }
+      ccx.notify();
+    });
+  }
+
+  // 跨主机空间清理执行：对 ready 机器上的目标逐个 space.close（run 无返回值，
+  // 失败由宿主 toast），离线主机跳过并记入回执；关闭后 spaces() 变化驱动
+  // 重渲染，已关空间自动从目标清单消失，目标清空时回执一并撤下（banner）。
+  doClean(b, cleanByM, ready, cx) {
+    const targets = [];
+    const offMachines = [];
+    for (const [m, sps] of cleanByM) {
+      if (!!m && ready && !ready.has(m)) { offMachines.push(m); continue; }
+      for (const sp of sps) targets.push(sp);
+    }
+    if (!targets.length) return;
+    for (const sp of targets) { try { run("space.close", { id: sp.id }); } catch {} }
+    this.cleanResult.set(b.tag, "已请求关闭 " + targets.length + " 个空间" +
+      (offMachines.length ? "；主机 " + offMachines.join("、") + " 离线未清理（恢复后可再清）" : ""));
+    cx.notify();
+  }
+
+  // 请编排者收尾：hc send 投递收尾指令（关全部 worker 派发空间 + 账本移入
+  // archive/ 归档）到编排者终端——地址可以是跨机形式（hc send 原生支持）。
+  // 成功记 wrapSent（HH:MM）并收起确认框，失败记 wrapErr 供行内重试；交互
+  // 与 B14 sendFix 同模式。
+  sendWrap(tag, orchAddr, msg, cx) {
+    if (this.wrapBusy.has(tag)) return;
+    if (!orchAddr) return;
+    this.wrapBusy.add(tag);
+    this.wrapErr.delete(tag);
+    cx.notify();
+    cx.spawn(async (ccx) => {
+      let err = null;
+      try {
+        const r = await hc(["send", orchAddr, msg]);
+        if (r.code !== 0) err = String(r.stderr || r.stdout || "exit " + r.code).trim();
+      } catch (e) { err = String((e && e.message) || e); }
+      this.wrapBusy.delete(tag);
+      if (err) this.wrapErr.set(tag, err);
+      else {
+        this.wrapSent.set(tag, hm(new Date()));
+        this.wrapAsk.delete(tag);
       }
       ccx.notify();
     });
