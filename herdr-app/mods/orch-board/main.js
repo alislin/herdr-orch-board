@@ -40,6 +40,21 @@
 //   archive/ 归档（mod 不删不移磁盘文件）。
 // 空间排序: 含未 done 任务的空间恒在最前，档内按加入锚点(taskStart 三级降级，
 //   生命周期内恒定)倒序；组内 boards 顺序维持现状。
+// 视图状态同步(C6): ✕/↩ 的关闭状态写入编排目录共享文件 board-view.json
+//   （{"op":"hide"|"unhide","at":毫秒,"by":设备}），各机看板扫描时随行读取、
+//   按 LWW（较新操作胜）收敛——关闭状态从「设备偏好」变成「任务属性」，跨机
+//   统一显示。本地 localStorage(orchboard.hidden) 为 overlay 兜底离线写入；
+//   旧格式 1 向后兼容为 {hide, at:0}（时刻未知：不自动复活、只提示）。
+// 复活召回(C0): 被关闭的编排一旦①账本复活（隐藏后 updated 又刷新且非 done）
+//   或②代理复活（派发空间出现新面孔 working/blocked 代理，覆盖「先派发后
+//   记账」违约场景；同一批代理持续工作不重复触发，新 tab 重派才再触发）→
+//   整族自动解除关闭回任务清单并写回共享文件；done 且无新代理不受影响。
+// 空状态升级(C1/C4): 代理在跑但无账本时红行提示「疑似未记账编排」并给一键
+//   「📨 请编排者记账」（worker 终端 parent 反推编排者，hc send 跨机投递）；
+//   归档卡交叉提示「已关闭/已归档但仍有代理在跑」。
+// 未就绪机器(C2): 连接着但 layout 非 ready 的机器，顶部 dim 行提示其账本未
+//   扫描（此前静默跳过，远端账本缺失无从察觉）；磁盘 archive/ 名单随扫描
+//   带回（C5），供空状态区分「未记账」与「已磁盘归档」。
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle } from "gpui-base"; // ScrollHandle 构造器在 gpui-base 模块（d.ts declare module "gpui-base" 内）
@@ -72,9 +87,11 @@ const PS_SCAN = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($fa
   "$r = Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | ForEach-Object { " +
   "$f = Join-Path $_.FullName 'status.json'; if (Test-Path -LiteralPath $f) { " +
   "$ds = Get-ChildItem -LiteralPath $_.FullName -File -Filter *.md -ErrorAction SilentlyContinue | ForEach-Object { @{ name = $_.Name; mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds; size = $_.Length } }; " +
-  "@{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds; docs = @($ds) } } }; " +
+  "$vp = Join-Path $_.FullName 'board-view.json'; $view = $null; if (Test-Path -LiteralPath $vp) { $view = [IO.File]::ReadAllText($vp) }; " +
+  "@{ dir = $_.Name; json = [IO.File]::ReadAllText($f); mtime = [int64](($_.LastWriteTimeUtc) - [datetime]'1970-01-01').TotalMilliseconds; docs = @($ds); view = $view } } }; " +
   "$dirs = (Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue).Name; " +
-  "@{ root = $root; dirs = @($dirs); rows = @($r) } | ConvertTo-Json -Depth 4 -Compress";
+  "$arch = Join-Path $root 'archive'; $archDirs = @(); if (Test-Path -LiteralPath $arch) { $archDirs = @(Get-ChildItem -LiteralPath $arch -Directory -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }; " +
+  "@{ root = $root; dirs = @($dirs); rows = @($r); archDirs = @($archDirs) } | ConvertTo-Json -Depth 4 -Compress";
 // POSIX 扫描脚本：输出与 PS 同构的 {root, dirs, rows}。status.json 内容 base64
 // 编码（字母表即 JSON 安全字符，免转义；macOS/BusyBox base64 默认折行 → tr 除
 // 换行；无 base64 命令时回退 openssl；mtime 秒 → 毫秒）。目录名与文档名剥离
@@ -101,8 +118,15 @@ for e in "$root"/*; do
   if command -v base64 >/dev/null 2>&1; then b=$(base64 "$f" | tr -d "\\n")
   elif command -v openssl >/dev/null 2>&1; then b=$(openssl base64 -A < "$f")
   else b=""; fi
+  v=""
+  vf="$e/board-view.json"
+  if [ -f "$vf" ]; then
+    if command -v base64 >/dev/null 2>&1; then v=$(base64 "$vf" | tr -d "\\n")
+    elif command -v openssl >/dev/null 2>&1; then v=$(openssl base64 -A < "$vf")
+    else v=""; fi
+  fi
   if [ "$sep" = 1 ]; then sep=0; else printf ','; fi
-  printf '{"dir":"%s","json":"%s","mtime":%s,"docs":[' "$n" "$b" "$m"
+  printf '{"dir":"%s","json":"%s","mtime":%s,"view":"%s","docs":[' "$n" "$b" "$m" "$v"
   sep2=1
   for g in "$e"/*.md; do
     [ -f "$g" ] || continue
@@ -114,6 +138,14 @@ for e in "$root"/*; do
     printf '{"name":"%s","mtime":%s,"size":%s}' "$dn" "$dm" "$ds"
   done
   printf ']}'
+done
+printf '],"archDirs":['
+sep3=1
+for e in "$root"/archive/*; do
+  [ -d "$e" ] || continue
+  n=$(basename "$e" | tr -d '"\\\\')
+  if [ "$sep3" = 1 ]; then sep3=0; else printf ','; fi
+  printf '"%s"' "$n"
 done
 printf ']}\n'`;
 // UTF-16LE base64：PowerShell -EncodedCommand 投递用（经 cmd 入口时避开其
@@ -347,6 +379,16 @@ function mainSpaceOf(b, spaceList, workerByMachine) {
   return base ? { name: base, verified: false } : null;
 }
 
+// ---- 视图状态跨机同步（C6）/ 复活（C0）辅助 ----
+// 共享文件 board-view.json 的合法形态：{"op":"hide"|"unhide","at":毫秒,"by":设备}。
+// 解析失败 / 结构不符 → null（视作无状态，文件内容损坏不致误隐藏）。
+function normFileView(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const at = Number(v.at);
+  if ((v.op !== "hide" && v.op !== "unhide") || !Number.isFinite(at) || at < 0) return null;
+  return { op: v.op, at, by: String(v.by ?? "") };
+}
+
 export default class OrchBoard extends View {
   init(_props, cx) {
     this.boards = [];
@@ -404,6 +446,30 @@ export default class OrchBoard extends View {
     this.doneOpen = new Set();
     // 空状态「编排相关代理」折叠态：内存态不持久化，默认收起（与 doneOpen 同模式）。
     this.fallbackAgentsOpen = false;
+    // 设备标识（C6）：共享视图状态 board-view.json 的 by 字段，本机随机生成一次。
+    try { this.deviceId = localStorage.getItem("orchboard.device") ?? ""; } catch { this.deviceId = ""; }
+    if (!this.deviceId) {
+      this.deviceId = "d" + Math.random().toString(36).slice(2, 10);
+      try { localStorage.setItem("orchboard.device", this.deviceId); } catch {}
+    }
+    // 视图状态跨机同步（C6）：viewPending tag → 待补写的共享状态（离线/失败暂存，
+    // 机器恢复 ready 后随扫描补写）；viewInFlight 在途防重复投递。overlay 即
+    // this.hidden（旧格式 1 → {hide, at:0}，normLocalView 兼容）。
+    this.viewPending = new Map();
+    this.viewInFlight = new Set();
+    // 磁盘 archive/ 目录名名单（C5）："local" | 机器 → 名单，来源本轮成功扫描才覆盖。
+    this.archDirs = new Map();
+    // 本轮连接着但 layout 非 ready 的机器（C2 顶部提示行，每轮 scanRemote 重算）。
+    this.pendingMachines = [];
+    // 代理复活标记（C0）：tag → 上次复活时的工作代理地址集。同一批代理持续工作
+    // 不重复触发（防 ✕ 后立即弹回），新 tab 重派（新地址）才再次复活。内存态。
+    this.agentRevive = {};
+    // 空状态「请编排者记账」（C1）：ask/sent/err/busy 四件套，键 = 空间组键，
+    // 与 B14 fix* 同构的内存态。
+    this.nudgeAsk = new Set();
+    this.nudgeSent = new Map();
+    this.nudgeErr = new Map();
+    this.nudgeBusy = new Set();
     // 汇总行跳转（汇总面板行 → 编排卡）：scrollHandle 挂 board-scroll 容器；
     // sectionIndex 记录 tag → board-scroll 直接子元素索引（render 每轮重建）；
     // highlightTag/highlightUntil 跳转高亮窗口（2 秒，内存态）。
@@ -505,6 +571,7 @@ export default class OrchBoard extends View {
           liveBySource.set("local", new Set(parsed.dirNames));
         if (parsed.badDirs.length) this.parseErrs.set("local", parsed.badDirs);
         else this.parseErrs.delete("local");
+        if (parsed.archDirs) this.archDirs.set("local", parsed.archDirs);
       }
       // 远端机器并行扫描（单机失败记 machineErr，不影响本地与他机）。
       await this.scanRemote(liveBySource);
@@ -513,6 +580,19 @@ export default class OrchBoard extends View {
       this.boards = [...localBoards, ...remote].sort((a, b) =>
         (PRIO[b.overall] ?? 0) - (PRIO[a.overall] ?? 0) ||
         String(b.updated).localeCompare(String(a.updated)));
+      // 视图状态 LWW 调解（C6）：文件与本地 overlay 取较新操作；本地较新补写
+      // 共享文件（含旧格式迁移），文件较新采纳——✕/↩ 在多机之间 ≤ 一轮扫描收敛。
+      this.reconcileViews();
+      // 补写离线期间积压的视图状态：仅当来源机器 ready（local 恒试）；目录已
+      // 消失且无隐藏键的积压直接丢弃。
+      const readyNow = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name).filter(Boolean));
+      for (const [ptag, pst] of [...this.viewPending]) {
+        const pi = ptag.indexOf("/");
+        const pmachine = pi >= 0 ? ptag.slice(0, pi) : null;
+        if (pmachine && !readyNow.has(pmachine)) continue;
+        if (!this.boards.some((b) => b.tag === ptag) && !this.hidden[ptag]) { this.viewPending.delete(ptag); continue; }
+        this.pushViewSafe(ptag, pst).catch(() => {});
+      }
       // localStorage 修剪：只动「本轮成功扫描且枚举自洽」来源的键，未扫来源不动。
       if (liveBySource.size > 0) this.pruneStorage(liveBySource);
       this.autoFold();
@@ -556,10 +636,16 @@ export default class OrchBoard extends View {
           return null;
         }
         b.docs = Array.isArray(x.docs) ? x.docs : [];
+        // 共享视图状态（C6）：POSIX 扫描 base64 携带，PS 原生字符串；损坏 → null。
+        const viewRaw = x.view ? (b64json ? b64Utf8(x.view) : String(x.view)) : null;
+        b.view = viewRaw ? this.normFileView(this.safeParse(viewRaw)) : null;
         return b;
       })
       .filter(Boolean);
-    return { boards, dirNames, hasJson, badDirs, root: v && typeof v.root === "string" ? v.root : null };
+    const archDirs = Array.isArray(v && v.archDirs)
+      ? v.archDirs.filter((x) => x != null && x !== "").map(String)
+      : null;
+    return { boards, dirNames, hasJson, badDirs, root: v && typeof v.root === "string" ? v.root : null, archDirs };
   }
 
   // 远端扫描调度：machines() 枚举，仅 layout:"ready" 纳入；离线/加载中的机器
@@ -568,13 +654,17 @@ export default class OrchBoard extends View {
   async scanRemote(liveBySource) {
     const ms = machines();
     const listed = new Set(ms.map((m) => m.name).filter(Boolean));
+    this.pendingMachines = [];
     for (const k of [...this.remoteBoards.keys()]) if (!listed.has(k)) this.remoteBoards.delete(k);
     for (const k of [...this.machineErr.keys()]) if (!listed.has(k)) this.machineErr.delete(k);
     for (const k of [...this.parseErrs.keys()]) if (k !== "local" && !listed.has(k)) this.parseErrs.delete(k);
+    for (const k of [...this.archDirs.keys()]) if (k !== "local" && !listed.has(k)) this.archDirs.delete(k);
     const jobs = [];
     for (const m of ms) {
       if (!m.name) continue;
-      if (m.layout !== "ready") { this.machineShell.delete(m.name); this.machineErr.delete(m.name); continue; }
+      // 非 ready：清缓存保留旧 boards，记入 pendingMachines（C2 顶部提示行——
+      // 此前静默跳过，远端账本缺失无从察觉）。
+      if (m.layout !== "ready") { this.machineShell.delete(m.name); this.machineErr.delete(m.name); this.pendingMachines.push(m.name); continue; }
       jobs.push(this.scanMachine(m.name, liveBySource));
     }
     if (jobs.length) await Promise.allSettled(jobs);
@@ -602,6 +692,7 @@ export default class OrchBoard extends View {
       if (parsed.dirNames !== null && !(parsed.dirNames.length === 0 && parsed.hasJson))
         liveBySource.set(name, new Set(parsed.dirNames.map((d) => name + "/" + d)));
       if (parsed.root) this.machineRoots.set(name, parsed.root); // 弹窗读远端文档用
+      if (parsed.archDirs) this.archDirs.set(name, parsed.archDirs); // C5 磁盘归档名单
       this.remoteBoards.set(name, parsed.boards);
       if (parsed.badDirs.length) this.parseErrs.set(name, parsed.badDirs);
       else this.parseErrs.delete(name);
@@ -967,6 +1058,7 @@ export default class OrchBoard extends View {
     const ro = opts.readonly === true; // 归档区只读横幅：无折叠交互
     const lost = opts.cls === "lost";  // 失联标记：chip + 灰化
     const alertCount = opts.alertCount ?? 0; // red 告警条数（折叠态 ⚠ N 仍显示）
+    const hint = opts.hint ?? null; // 归档只读卡的交叉提示（C4：已关闭/已归档但仍有动静）
     const manuallyHidden = !!this.hidden[b.tag];
     const o = OVERALL[b.overall];
     const label = o ? o.label : b.overall === "none" ? "无语义状态" : b.overall;
@@ -1024,25 +1116,33 @@ export default class OrchBoard extends View {
     const hideBtn = canHide ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
       .text_color(t.dim).flex().items_center()
       .hover((el) => el.bg(t.hover)).child("✕")
-      .tooltip("手动退出：同编排各主机的板一并移入归档，归档区可 ↩ 召回")
+      .tooltip("手动退出：同编排各主机的板一并移入归档（状态跨机同步）；新一轮工作开始会自动召回，也可在归档区 ↩ 手动召回")
       .id("hide-" + b.tag)
       .on_click((_e, icx) => {
         icx.stop_propagation();
         // 家族化：同编排跨机的板一并隐藏（交叉管理下他机的账本不再留在
-        // 活动清单）；纯本地视图状态，↩ 整族召回。
-        for (const x of this.relatedBoards(b)) this.hidden[x.tag] = 1;
-        try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
+        // 活动清单）。写时间戳 overlay + 共享文件 board-view.json（C6）——
+        // 关闭状态跨机同步，新一轮活动由 C0 自动召回。
+        const at = Date.now();
+        const fam = this.relatedBoards(b);
+        for (const x of fam) this.hidden[x.tag] = { op: "hide", at, by: this.deviceId };
+        this.persistHidden();
+        for (const x of fam) this.pushViewSafe(x.tag, { op: "hide", at, by: this.deviceId }).catch(() => {});
         icx.notify();
       })] : [];
     // ↩ 召回：归档区中被 ✕ 手动隐藏的行，点击清除手动隐藏（恢复按规则计算）。
     const unhideBtn = ro && manuallyHidden ? [div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
       .text_color(t.muted).flex().items_center()
       .hover((el) => el.bg(t.hover)).child("↩")
+      .tooltip("召回：清除手动关闭（状态跨机同步，其它主机也会恢复显示）")
       .id("unhide-" + b.tag)
       .on_click((_e, icx) => {
         icx.stop_propagation();
-        for (const x of this.relatedBoards(b)) delete this.hidden[x.tag];
-        try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
+        const at = Date.now();
+        const fam = this.relatedBoards(b);
+        for (const x of fam) delete this.hidden[x.tag];
+        this.persistHidden();
+        for (const x of fam) this.pushViewSafe(x.tag, { op: "unhide", at, by: this.deviceId }).catch(() => {});
         icx.notify();
       })] : [];
     // 🧹 清理空间（方案 D / 跨主机化）：归档卡一键关闭该编排的 worker 派发空间。
@@ -1194,7 +1294,9 @@ export default class OrchBoard extends View {
         ...(blockedN && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("受阻 " + blockedN)] : []),
         ...(lost && !ro ? [div().flex_none().text_size(11).font_semibold().text_color(t.blocked).child("失联")] : []),
       ]);
-    return v_flex().w_full().gap(2).children([headRow, metaRow, ...cleanRow, ...wrapRow, ...cleanResultRow, ...wrapReceipt]);
+    return v_flex().w_full().gap(2).children([headRow, metaRow,
+      ...(hint ? [div().w_full().pt(2).text_size(11).font_semibold().text_color(t.blocked).child("⚠ " + hint)] : []),
+      ...cleanRow, ...wrapRow, ...cleanResultRow, ...wrapReceipt]);
   }
 
   // 告警行，返回 { level: "red" | "amber", text }[]（B6 结构化）：
@@ -1419,12 +1521,32 @@ export default class OrchBoard extends View {
     return v_flex().w_full().p(10).gap(4).rounded(10).bg(t.popover).children([head, ...rows]);
   }
 
+  // 归档只读卡的交叉提示（C4）：手动关闭但账本又有动静（旧格式 at=0 无法判定
+  // 时刻 → 非 done 即提示）/ 账本已完结或超时归档但派发空间仍有代理在跑。
+  // 提示为红行；↩（手动关闭）/ 📨 请编排者收尾（编排者在线）按钮照常由 banner 画。
+  archivedHint(b, workingBySpace) {
+    const h = this.normLocalView(this.hidden[b.tag]);
+    if (h) {
+      if (h.at === 0 && b.overall !== "done")
+        return "已手动关闭且账本未完结（旧记录无时刻，无法自动召回）——若已接续工作请 ↩ 召回";
+      const last = this.lastActivity(b);
+      if (h.at > 0 && last != null && last > h.at && b.overall !== "done")
+        return "账本在隐藏之后又有动静——若已接续工作请 ↩ 召回";
+      if (b.overall === "done" && this.spaceHasWorking(b, workingBySpace))
+        return "账本已完结且已关闭，但派发空间仍有代理在跑——可 📨 请编排者核对收尾";
+      return null;
+    }
+    if ((b.cls === "exit" || b.cls === "exit-lost") && this.spaceHasWorking(b, workingBySpace))
+      return "账本已完结/超时归档，但派发空间仍有代理在跑——可 📨 请编排者核对收尾";
+    return null;
+  }
+
   // 归档区（B）：固定在所有组之后，不参与排序。开关 localStorage
   // orchboard.showarchived 默认关；开启后展示灰化只读横幅（只 banner 不渲染
   // 步骤与警示）；被 ✕ 手动隐藏的行额外带 ↩ 召回（banner 内实现）。
   // ready（机器 → layout ready 集合）透传给 banner：主机离线的归档卡不画
-  // 「🧹 清理空间」（space.close 对不可达机器必败）。
-  archivedBlock(t, archived, byAny, spaceList, now, cx, ready) {
+  // 「🧹 清理空间」（space.close 对不可达机器必败）；workingBySpace 供 C4 交叉提示。
+  archivedBlock(t, archived, byAny, spaceList, now, cx, ready, workingBySpace) {
     if (!archived.length) return [];
     const head = h_flex().w_full().gap(6).items_center().pt(4)
       .id("arch-toggle")
@@ -1441,7 +1563,8 @@ export default class OrchBoard extends View {
       ]);
     const rows = this.showArchived
       ? archived.map((b) => v_flex().w_full().p(10).gap(5).rounded(10).bg(t.popover)
-          .children([this.banner(t, b, byAny, spaceList, now, cx, { readonly: true, ready })]))
+          .children([this.banner(t, b, byAny, spaceList, now, cx,
+            { readonly: true, ready, hint: this.archivedHint(b, workingBySpace) })]))
       : [];
     return [head, ...rows];
   }
@@ -1603,18 +1726,245 @@ export default class OrchBoard extends View {
     });
   }
 
-  // 空状态（无活动编排时渲染）：恒显一行「暂无编排任务」；仅「编排相关代理」
-  // （worker 派发空间里的 live 代理，判定见 agentSpaceOf）追加默认折叠的计数行
-  // ——普通会话不再罗列进看板（原实现列全部 live 代理，行样式与任务步骤同形，
-  // 被读成一排「未知任务」）。展开区明确标注「代理实况 · 非任务」，与任务清单
-  // 划清界限。折叠态内存态不持久化（fallbackAgentsOpen，面板重开回到默认收起）。
-  fallback(t, spaceList, now, known) {
+  // ---- 视图状态跨机同步（C6）----
+  // 本地 overlay 形态归一：旧格式 1 → {hide, at:0}（时刻未知：不自动复活，
+  // 只出 C4 提示；对共享文件的补写用 at:0，他机任何更新的操作都胜出）。
+  normLocalView(v) {
+    if (v === 1 || v === true) return { op: "hide", at: 0, by: "" };
+    return normFileView(v);
+  }
+  persistHidden() {
+    try { localStorage.setItem("orchboard.hidden", JSON.stringify(this.hidden)); } catch {}
+  }
+  // 单条视图状态写共享文件 <编排目录>/board-view.json。失败抛出，调用方记
+  // viewPending。本地与远端共用同一 exec 形态（扫描已证明 powershell 链路
+  // 可用；远端按 machineShell 平台缓存选 sh / powershell / pwsh / ps-cmd）。
+  async pushView(tag, state) {
+    const s = String(tag);
+    const i = s.indexOf("/");
+    const machine = i >= 0 ? s.slice(0, i) : null;
+    const dir = i >= 0 ? s.slice(i + 1) : s;
+    if (!dir || dir === "." || dir === ".." || /[\\/"']/.test(dir)) return;
+    const json = JSON.stringify(state);
+    const dirEsc = dir.replace(/'/g, "''");
+    const jsonEsc = json.replace(/'/g, "''");
+    const opts = machine ? { on: machine, timeout: 15000 } : {};
+    let r = null;
+    const shell = machine ? this.machineShell.get(machine) : "powershell";
+    if (machine && shell === "sh") {
+      const dirSh = dir.replace(/'/g, "'\\''");
+      const jsonSh = json.replace(/'/g, "'\\''");
+      r = await exec("sh", ["-c", 'd="$HOME/.opencode/orchestration/' + dirSh +
+        '/"; printf \'%s\' \'' + jsonSh + '\' > "$d/board-view.json"'], opts);
+    } else {
+      const script = "$d = Join-Path (Join-Path $HOME '.opencode') 'orchestration'; " +
+        "$p = Join-Path $d '" + dirEsc + "'; " +
+        "[IO.File]::WriteAllText((Join-Path $p 'board-view.json'), '" + jsonEsc +
+        "', [Text.UTF8Encoding]::new($false))";
+      if (machine && shell === "ps-cmd")
+        r = await exec("cmd", ["/c", "powershell", "-NoProfile", "-EncodedCommand", b64Utf16(script)], opts);
+      else if (machine && shell === "pwsh")
+        r = await exec("pwsh", ["-NoProfile", "-Command", script], opts);
+      else
+        r = await exec("powershell", ["-NoProfile", "-Command", script], opts);
+    }
+    if (!r || r.code !== 0) throw new Error(r ? (r.stderr || "exit " + r.code) : (machine ? "exec 失败" : "exec 不可用"));
+  }
+  // 带防重/暂存的写入口：在途时最新状态直接入 pending（下轮扫描补写，避免
+  // 直写丢失）；失败也记 pending（机器恢复 ready 后随扫描补写）。
+  async pushViewSafe(tag, state) {
+    if (!this.viewInFlight) this.viewInFlight = new Set();
+    if (this.viewInFlight.has(tag)) { this.viewPending.set(tag, state); return; }
+    this.viewInFlight.add(tag);
+    try {
+      await this.pushView(tag, state);
+      this.viewPending.delete(tag);
+    } catch {
+      this.viewPending.set(tag, state);
+    } finally {
+      this.viewInFlight.delete(tag);
+    }
+  }
+  // LWW 调解（scan 组装 boards 后调用）：共享文件与本地 overlay 取较新操作。
+  // 文件较新 → 采纳（他机 ✕/↩ 收敛到本机）；本地较新/文件缺失 → 补写文件
+  // （含旧格式迁移与离线期间的本地操作）。
+  reconcileViews() {
+    let dirty = false;
+    const pushes = [];
+    for (const b of this.boards) {
+      const f = normFileView(b.view);
+      const l = this.normLocalView(this.hidden[b.tag]);
+      if (f && l) {
+        if ((f.at || 0) > (l.at || 0)) {
+          if (f.op === "hide") this.hidden[b.tag] = f; else delete this.hidden[b.tag];
+          dirty = true;
+        } else if ((l.at || 0) > (f.at || 0)) {
+          pushes.push({ tag: b.tag, state: l });
+        }
+      } else if (f && !l) {
+        if (f.op === "hide") { this.hidden[b.tag] = f; dirty = true; }
+      } else if (l && !f) {
+        pushes.push({ tag: b.tag, state: l });
+      }
+    }
+    if (dirty) this.persistHidden();
+    for (const p of pushes) this.pushViewSafe(p.tag, p.state).catch(() => {});
+  }
+
+  // ---- 复活召回（C0，仅对 hidden 命中的板调用）----
+  // ① 账本复活：隐藏之后账本又有动静（lastActivity > 隐藏时刻）且非 done；
+  //    旧格式（at=0 时刻未知）不自动复活 → C4 归档行提示兜底。
+  // ② 代理复活：派发空间出现「新面孔」工作代理（地址不在上次复活标记里）——
+  //    覆盖「先派发后记账」违约场景；同一批代理持续工作不重复触发（防 ✕ 后
+  //    立即弹回的抖动），新 tab 重派（新地址）才再次复活。
+  viewRevived(b, now, workingBySpace) {
+    const h = this.normLocalView(this.hidden[b.tag]);
+    if (!h) return false;
+    const last = this.lastActivity(b);
+    if (h.at > 0 && last != null && last > h.at && b.overall !== "done") return true;
+    if (!b.space) return false;
+    const cur = new Set();
+    for (const [nm, addrs] of workingBySpace) {
+      if (!spaceNameMatches(nm, b.space)) continue;
+      for (const a of addrs) cur.add(a);
+    }
+    if (!cur.size) return false;
+    const mark = this.agentRevive[b.tag];
+    if (mark && [...cur].every((a) => mark.addrs.includes(a))) return false;
+    this.agentRevive[b.tag] = { addrs: [...cur] };
+    return true;
+  }
+  // 派发空间是否还有工作代理（C4 归档提示用；含全部 working/blocked 地址）。
+  spaceHasWorking(b, workingBySpace) {
+    if (!b.space) return false;
+    for (const [nm, addrs] of workingBySpace) if (spaceNameMatches(nm, b.space)) return true;
+    return false;
+  }
+
+  // 空状态「请编排者记账」（C1）：hc send 投递补账指令（sendFix 同构，键 =
+  // 空间组键，内存态四件套）。地址可以是跨机形式。
+  sendNudge(key, orch, msg, cx) {
+    if (this.nudgeBusy.has(key)) return;
+    if (!orch) return;
+    this.nudgeBusy.add(key);
+    this.nudgeErr.delete(key);
+    cx.notify();
+    cx.spawn(async (ccx) => {
+      let err = null;
+      try {
+        const r = await hc(["send", orch, msg]);
+        if (r.code !== 0) err = String(r.stderr || r.stdout || "exit " + r.code).trim();
+      } catch (e) { err = String((e && e.message) || e); }
+      this.nudgeBusy.delete(key);
+      if (err) this.nudgeErr.set(key, err);
+      else {
+        this.nudgeSent.set(key, hm(new Date()));
+        this.nudgeAsk.delete(key);
+      }
+      ccx.notify();
+    });
+  }
+
+  // 空状态（无活动编排时渲染）：恒显一行「暂无编排任务」；归档区非空时补一行
+  // 入口提示（C3，防「任务看起来丢了」）；「编排相关代理」（worker 派发空间里
+  // 的 live 代理，判定见 agentSpaceOf）按空间分组交叉比对（C1/C4）——已关闭/
+  // 已磁盘归档 → 提示实情，无任何账本痕迹 → 红行「疑似未记账编排」并给一键
+  // 「📨 请编排者记账」（worker 终端 parent 反推编排者，hc send 跨机投递）；
+  // 最后保留默认折叠的计数行与展开实况（普通会话仍不进看板）。折叠态内存态。
+  fallback(t, spaceList, now, known, archived, archDirNames) {
     const workers = sharedWorkerSets();
     const orch = terminals().filter((x) =>
       x.state === "live" && (x.status || x.agent) && agentSpaceOf(x, spaceList, workers));
     const rows = [div().w_full().text_size(12).text_color(t.muted)
       .child("暂无编排任务 —— 编排代理按 herdr.md「编排账本与状态视图」条款维护 status.json 后，这里显示任务清单")];
+    if (archived.length) {
+      rows.push(div().w_full().text_size(11).text_color(t.dim)
+        .child("另有 " + archived.length + " 个已归档编排 —— 底部「已归档 N」可展开（↩ 可召回手动关闭的卡）"));
+    }
     if (orch.length) {
+      // 按派发空间分组，交叉比对归档档位与磁盘 archive/ 名单（C1/C4）。
+      const byAny = new Map();
+      for (const x of terminals()) { byAny.set(x.address, x); if (x.name) byAny.set(x.name, x); }
+      const groups = new Map();
+      for (const x of orch) {
+        const sp = agentSpaceOf(x, spaceList, workers);
+        if (!sp) continue;
+        const k = (sp.machine ?? "") + "\x00" + sp.name;
+        if (!groups.has(k)) groups.set(k, { sp, terms: [] });
+        groups.get(k).terms.push(x);
+      }
+      for (const g of groups.values()) {
+        const label = g.sp.name + (g.sp.machine ? "（主机 " + g.sp.machine + "）" : "");
+        const workingN = g.terms.filter((x) => (x.status ?? "") === "working").length;
+        const taskBase = g.sp.name.replace(/-(agents)(-\d+)?$/, "");
+        const closed = archived.find((b) =>
+          (!!b.space && spaceNameMatches(g.sp.name, b.space)) ||
+          (!!taskBase && dirOf(b.tag).endsWith(taskBase)));
+        const diskArch = [...archDirNames].some((d) => !!taskBase && d.endsWith(taskBase));
+        const why = closed
+          ? "此编排此前已手动关闭，但仍有代理在跑——若已接续工作请在归档区 ↩ 召回（新一轮活动会自动召回）"
+          : diskArch
+          ? "该任务的账本已磁盘归档（archive/），但仍有代理在跑"
+          : "疑似未记账编排——代理已派发但未见 status.json（herdr.md「先记账、后等待」）";
+        rows.push(div().w_full().text_size(11).font_semibold().text_color(t.blocked)
+          .child("⚠ " + why + "：" + label + " · " + g.terms.length + " 个代理（" + workingN + " 个工作中）"));
+        // 编排者推断：worker 终端 parent 反查 live 终端（本机裸 id / 远端带机器
+        // 前缀，hc send 原生支持），给一键「📨 请编排者记账」。
+        let orchAddr = null;
+        for (const x of g.terms) {
+          const p = String(x.parent ?? "");
+          const pt = p ? byAny.get(p) : null;
+          if (pt && pt.state === "live") { orchAddr = p; break; }
+        }
+        const key = (g.sp.machine ?? "") + "\x00" + g.sp.name;
+        if (orchAddr) {
+          const busy = this.nudgeBusy.has(key);
+          const sent = this.nudgeSent.get(key);
+          const err = this.nudgeErr.get(key);
+          const ask = this.nudgeAsk.has(key);
+          const msg = "「看板」你的编排（派发空间 " + g.sp.name + "）仍有代理在跑，但编排根下找不到对应 status.json 账本，看板无法显示该任务。" +
+            "请立即按 herdr.md「编排账本与状态视图」条款补记账本：用 write 工具创建 ~/.opencode/orchestration/<仓库>-<任务>/status.json，" +
+            "写全 task / repo / space / orchestrator / started_at / updated / overall 与 steps 全计划清单" +
+            "（时间戳用 Get-Date -Format \"yyyy-MM-ddTHH:mm:ss\" 实取带时刻），写完自查 JSON 可解析。";
+          rows.push(h_flex().gap(6).items_center().flex_wrap().w_full().children([
+            div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+              .text_color(busy ? t.dim : t.muted).flex().items_center()
+              .hover((el) => el.bg(t.hover)).child(busy ? "发送中…" : "📨 请编排者记账")
+              .id("nudge-" + key)
+              .on_click((_e, icx) => {
+                icx.stop_propagation();
+                if (this.nudgeBusy.has(key)) return;
+                if (this.nudgeAsk.has(key)) this.nudgeAsk.delete(key); else this.nudgeAsk.add(key);
+                icx.notify();
+              }),
+            ...(sent ? [div().flex_none().text_size(11).text_color(t.done ?? t.muted).child("✓ 已通知 " + sent + "（未记账可再发）")] : []),
+            ...(err ? [div().flex_none().text_size(11).text_color(t.blocked).child("投递失败: " + err)] : []),
+          ]));
+          if (ask) {
+            rows.push(v_flex().w_full().gap(3).px(6).py(2).rounded(6).bg(t.chrome)
+              .id("nudge-ask-" + key)
+              .on_mouse_down("left", (e, icx) => icx.stop_propagation())
+              .children([
+                div().w_full().text_size(11).text_color(t.muted).child("投递到 " + orchAddr + "（hc send，粘贴并回车）· 消息："),
+                div().w_full().text_size(11).text_color(t.dim).child(msg),
+                h_flex().gap(8).items_center().children([
+                  div().flex_none().px(6).h(18).rounded(5).text_size(11).font_semibold()
+                    .text_color(t.blocked).flex().items_center()
+                    .hover((el) => el.bg(t.hover)).child(this.nudgeBusy.has(key) ? "发送中…" : "发送")
+                    .id("nudge-send-" + key)
+                    .on_click((_e, icx) => { icx.stop_propagation(); this.sendNudge(key, orchAddr, msg, icx); }),
+                  div().flex_none().px(6).h(18).rounded(5).text_size(11).text_color(t.dim).flex().items_center()
+                    .hover((el) => el.bg(t.hover)).child("取消")
+                    .id("nudge-cancel-" + key)
+                    .on_click((_e, icx) => { icx.stop_propagation(); this.nudgeAsk.delete(key); icx.notify(); }),
+                ]),
+              ]));
+          }
+        } else {
+          rows.push(div().w_full().text_size(11).text_color(t.dim)
+            .child("无法定位编排者（worker 终端无 parent 映射）——请人工核对并补记账本"));
+        }
+      }
       const open = this.fallbackAgentsOpen;
       rows.push(h_flex().gap(6).items_center()
         .id("fallback-agents")
@@ -1697,15 +2047,41 @@ export default class OrchBoard extends View {
         setShared("orchboard.workerSpaces", pub);
       }
     } catch {}
+    // 派发空间 → 工作中代理地址集（C0 代理复活信号 + C4 归档提示）：只认
+    // working/blocked——收尾三档下长期存活、闲置待命的 worker 不得触发复活。
+    const workingBySpace = new Map();
+    {
+      const workersSet = sharedWorkerSets();
+      for (const x of all) {
+        if (x.state !== "live") continue;
+        const st = x.status ?? null;
+        if (st !== "working" && st !== "blocked") continue;
+        const sp = agentSpaceOf(x, spaceList, workersSet);
+        if (!sp) continue;
+        if (!workingBySpace.has(sp.name)) workingBySpace.set(sp.name, new Set());
+        workingBySpace.get(sp.name).add(String(x.address));
+      }
+    }
     // 退出机制分档：未退出 → 清单与汇总；done>48h / 失联>14 天 / ✕ 手动隐藏 → 归档区。
+    // 手动隐藏的板先过 C0 复活判定：账本复活 / 派发空间出现新工作代理 → 整族
+    // 解除关闭回任务清单，并写回共享文件（三端同步恢复）。
     const activeBoards = [];
     const archivedBoards = [];
+    const unhideTags = [];
+    let hiddenDirty = false;
     for (const b of this.boards) {
       b.mainSpace = mainSpaceOf(b, spaceList, workerByMachine); // 唯一调用点（含归档，与 b.docs 同模式）
       b.cls = this.classify(b, now); // 分档结果挂板，section / warn 计算复用
+      if (this.hidden[b.tag] && this.viewRevived(b, now, workingBySpace)) {
+        for (const x of this.relatedBoards(b)) {
+          if (this.hidden[x.tag] !== undefined) { delete this.hidden[x.tag]; hiddenDirty = true; unhideTags.push(x.tag); }
+        }
+      }
       if (this.hidden[b.tag] || b.cls === "exit" || b.cls === "exit-lost") archivedBoards.push(b);
       else activeBoards.push(b);
     }
+    if (hiddenDirty) this.persistHidden();
+    for (const tag of unhideTags) this.pushViewSafe(tag, { op: "unhide", at: now, by: this.deviceId }).catch(() => {});
     const ready = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name).filter(Boolean));
     // 告警统一计算（B5）：对每个未退出 board 算 b.warns（warnRows + 失联行），
     // section / 汇总面板只读——折叠隐藏时不重算，面板与卡片口径一致。
@@ -1766,16 +2142,25 @@ export default class OrchBoard extends View {
     }
     // 汇总面板：scanErr 或无未退出空间（全零行无意义）时整个不渲染。
     const showSummary = !this.scanErr && groupList.length > 0;
+    // 磁盘 archive/ 目录名名单（C5，各机扫描带回的并集）：空状态区分「未记账」
+    // 与「账本已磁盘归档」。
+    const archDirNames = new Set();
+    for (const v of this.archDirs.values()) for (const d of v) archDirNames.add(d);
     const machineErrRows = [...this.machineErr.entries()].map(([m, e]) =>
       div().w_full().text_size(11).text_color(t.blocked).child("主机 " + m + " 扫描失败: " + (e || "未知错误")));
+    // 非 ready 机器提示行（C2）：连接着但未就绪 → 其账本轮内未扫描，远端编排
+    // 可能因此缺失——此前完全静默，是「找不到编排任务」的盲区之一。
+    const pendingRows = (this.pendingMachines ?? []).map((m) =>
+      div().w_full().text_size(11).text_color(t.dim).child("主机 " + m + " 未就绪——其编排账本未扫描（连接恢复后自动纳入）"));
     const body = [];
     if (this.scanErr) body.push(div().w_full().text_size(11).text_color(t.blocked).child("扫描失败: " + this.scanErr));
     body.push(...machineErrRows);
+    body.push(...pendingRows);
     body.push(...this.badLedgerRows(t, byAny));
     const secOffset = body.length; // sections 在 body 中的起始索引 = 真实前缀长度（错误行/扫描失败行均占位）
     if (sections.length) body.push(...sections);
-    else body.push(...this.fallback(t, spaceList, now, known));
-    body.push(...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx, ready));
+    else body.push(...this.fallback(t, spaceList, now, known, archivedBoards, archDirNames));
+    body.push(...this.archivedBlock(t, archivedBoards, byAny, spaceList, now, cx, ready, workingBySpace));
     // tag → board-scroll 直接子元素索引（汇总行跳转）：body 每轮重建，索引同步
     // 每轮重算；scroll_to_item 点击时消费的是最近一轮布局。
     this.sectionIndex = new Map();

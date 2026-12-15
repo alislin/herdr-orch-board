@@ -296,6 +296,9 @@ TUI 新会话的模型优先按"目录 + agent 上次选择"的记忆取值，�
     任务目录移入 `~/.opencode/orchestration/archive/`（status.json 原样保留）。
     看板扫描只列编排根第一层目录，archive/ 下任务自然从面板退出，磁盘自清理；
     看板视图层另有 done 48h / 失联 14 天的本地隐藏兜底，旧编排者不守约也能退出。
+  - 编排目录下的 `board-view.json` 是 herdr-app 看板的视图状态文件（记录卡片
+    关闭/召回，各机看板据此同步显示状态）：由看板自动维护，编排者无需读写、
+    不得删除或改写；收尾归档时随目录整体移动即可。
 - worker 对话的可视范围：`--standalone` worker 的消息（含思考、工具调用、
   回复）只渲染在编排空间里它自己的 tab（Herdr 窗口实时可看）；它不进共享
   opencode 服务，你或用户从共享 opencode 窗口的 session 列表里只能看到标题、
